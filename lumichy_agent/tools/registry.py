@@ -7,19 +7,22 @@ contract than scratch_agents' manual Tool wrapper.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, Union
 
 from ..types import ContentType, Message, ToolCall, ToolResult
+
+FuncType = Callable[..., Union[str, Awaitable[str]]]
 
 
 @dataclass
 class ToolSpec:
     name: str
     description: str
-    func: Callable[..., str]
+    func: FuncType
     parameters: dict[str, Any] = field(default_factory=dict)
     dangerous: bool = False
 
@@ -36,6 +39,18 @@ class ToolSpec:
             return str(result)
         except TypeError as e:
             # Missing/extra argument -- report instead of crashing the loop.
+            return f"Tool argument error: {e}"
+        except Exception as e:  # noqa: BLE001
+            return f"Tool execution error: {type(e).__name__}: {e}"
+
+    async def call_async(self, args: dict[str, Any]) -> str:
+        """Like :meth:`call` but awaits coroutine functions (e.g. MCP tools)."""
+        try:
+            result = self.func(**args)
+            if inspect.isawaitable(result):
+                result = await result
+            return str(result)
+        except TypeError as e:
             return f"Tool argument error: {e}"
         except Exception as e:  # noqa: BLE001
             return f"Tool execution error: {type(e).__name__}: {e}"
@@ -106,4 +121,16 @@ def execute(call: ToolCall, context=None) -> ToolResult:
     if "ctx" in inspect.signature(spec.func).parameters or "context" in inspect.signature(spec.func).parameters:
         kwargs["ctx"] = context
     raw = spec.func(**kwargs)
+    return ToolResult(call.call_id, raw)
+
+
+async def execute_async(call: ToolCall, context=None) -> ToolResult:
+    """Async variant of :func:`execute` that awaits coroutine tool functions."""
+    spec = _REGISTRY.get(call.name)
+    if spec is None:
+        return ToolResult(call.call_id, f"Unknown tool: {call.name}", is_error=True)
+    kwargs: dict[str, Any] = dict(call.args)
+    if "ctx" in inspect.signature(spec.func).parameters or "context" in inspect.signature(spec.func).parameters:
+        kwargs["ctx"] = context
+    raw = await spec.call_async(kwargs)
     return ToolResult(call.call_id, raw)

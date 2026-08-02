@@ -51,6 +51,7 @@ def cmd_chat(args: argparse.Namespace) -> None:
         skills_prompt=skills_prompt,
         long_term=long_term,
         verbose=args.verbose,
+        mcp_config=args.mcp_config,
     )
     print(f"\nlumichy-agent> {args.message}\n")
     if args.async_mode:
@@ -79,6 +80,7 @@ def main() -> None:
     p_chat.add_argument("--plan", action="store_true", help="enable planning + reflection")
     p_chat.add_argument("--async", dest="async_mode", action="store_true", help="use async LLM calls")
     p_chat.add_argument("--verbose", action="store_true", help="log the agent's internal steps")
+    p_chat.add_argument("--mcp-config", default=None, help="path to mcp.json; connect & register MCP tools")
     p_chat.set_defaults(func=cmd_chat)
 
     p_eval = sub.add_parser("eval", help="Self-evaluate an answer")

@@ -7,7 +7,7 @@ from lumichy_agent.agent import Agent, State
 from lumichy_agent.context import ExecutionContext
 from lumichy_agent.llm import LlmProvider, LlmRequest, LlmResponse
 from lumichy_agent.types import ContentItem, Message, ToolCall
-from lumichy_agent.tools.registry import register, ToolSpec
+from lumichy_agent.tools.registry import execute, execute_async, register, ToolSpec
 
 
 class FakeProvider(LlmProvider):
@@ -54,3 +54,17 @@ def test_custom_tool_registration():
     from lumichy_agent.types import ToolCall
     res = execute(ToolCall("g1", "greet", {"name": "lumichy"}), None)
     assert res.output == "hi lumichy"
+
+
+def test_execute_async_with_coroutine_tool():
+    """execute_async must await coroutine tool functions (e.g. MCP tools)."""
+    async def a_greet(name: str) -> str:
+        return f"hi {name}"
+
+    spec = ToolSpec(name="a_greet", description="async greet", func=a_greet,
+                    parameters={"type": "object", "properties": {"name": {"type": "string"}},
+                                "required": ["name"]})
+    register(spec)
+    import asyncio
+    res = asyncio.run(execute_async(ToolCall("g2", "a_greet", {"name": "mcp"}), None))
+    assert res.output == "hi mcp"

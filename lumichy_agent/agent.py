@@ -19,9 +19,10 @@ from typing import Optional
 
 from .context import ExecutionContext, PendingToolCall, default_approval_callback
 from .llm import LlmProvider, LlmRequest
+from .mcp import connect_mcp_servers
 from .memory import ContextOptimizer, LongTermMemory, SessionMemory
 from .planning import Plan, Task, acreate_plan, areflect, create_plan, reflect
-from .tools.registry import all_tools, execute, schemas
+from .tools.registry import all_tools, execute, execute_async, schemas
 from .types import AgentEventHandler, AgentEvent, AgentResult, ContentItem, ContentType, Message
 
 
@@ -47,6 +48,7 @@ class Agent:
         approval_callback=default_approval_callback,
         verbose: bool = False,
         log_level: int = logging.INFO,
+        mcp_config: Optional[str] = None,
     ):
         self.provider = provider
         self.ctx = context or ExecutionContext()
@@ -59,6 +61,12 @@ class Agent:
         self.tool_schemas = schemas()
         if self.long_term:
             self.ctx.metadata["long_term"] = self.long_term
+
+        # MCP: a path to an mcp.json whose servers are connected and whose
+        # tools are registered automatically at the start of arun().
+        self.mcp_config = mcp_config
+        self._mcp_manager = None
+        self._mcp_connected = False
 
         self.verbose = verbose
         if verbose:
@@ -117,7 +125,9 @@ class Agent:
     def _build_request(self) -> LlmRequest:
         base = [self._system()] + self.ctx.messages
         optimized = ContextOptimizer.optimize(base, budget_tokens=10000)
-        return LlmRequest(messages=optimized, tools=self.tool_schemas, temperature=0.3)
+        # Always read the live registry so tools registered after __init__
+        # (e.g. MCP tools connected at run start) are included.
+        return LlmRequest(messages=optimized, tools=schemas(), temperature=0.3)
 
     def run(self, user_input: str) -> AgentResult:
         self.ctx.add_message(Message(role="user", content=[ContentItem.text_item(user_input)]))
@@ -220,13 +230,48 @@ class Agent:
         self.ctx.emit("final", output=result.output)
         return result
 
+    async def _connect_mcp(self) -> None:
+        """Connect to MCP servers (from ``mcp_config``) and register their tools.
+
+        Idempotent: only connects once per Agent instance.
+        """
+        if not self.mcp_config or self._mcp_connected:
+            return
+        self._mcp_manager = connect_mcp_servers(self.mcp_config)
+        await self._mcp_manager.__aenter__()
+        tool_names = await self._mcp_manager.register_all()
+        # MCP tools are registered after __init__, so refresh the cached schema.
+        self.tool_schemas = schemas()
+        self._mcp_connected = True
+        if self.verbose:
+            self._logger.info("MCP     -> registered tools: %s", ", ".join(tool_names) if tool_names else "(none)")
+
+    async def _disconnect_mcp(self) -> None:
+        if self._mcp_manager is not None:
+            try:
+                await self._mcp_manager.__aexit__(None, None, None)
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+            self._mcp_manager = None
+            self._mcp_connected = False
+
     async def arun(self, user_input: str) -> AgentResult:
         """Async variant of :meth:`run`.
 
         LLM calls use the provider's native async client, and tool execution is
         offloaded to a worker thread so the event loop stays responsive. The
         behaviour and return value are identical to :meth:`run`.
+
+        If ``mcp_config`` was supplied, the MCP servers are connected and their
+        tools registered automatically before the run starts.
         """
+        await self._connect_mcp()
+        try:
+            return await self._arun_inner(user_input)
+        finally:
+            await self._disconnect_mcp()
+
+    async def _arun_inner(self, user_input: str) -> AgentResult:
         self.ctx.add_message(Message(role="user", content=[ContentItem.text_item(user_input)]))
         if self.verbose:
             self.ctx.emit("user", prompt=user_input)
@@ -275,7 +320,7 @@ class Agent:
                     if not decision:
                         result_msg.add(ContentItem.tool_result(call.call_id, "Tool call denied by user.", is_error=True))
                         continue
-                    res = await asyncio.to_thread(execute, call, self.ctx)
+                    res = await execute_async(call, self.ctx)
                     tool_calls += 1
                     acted = True
                     self.ctx.emit("tool_result", name=res.call_id, output=res.output, is_error=res.is_error)
