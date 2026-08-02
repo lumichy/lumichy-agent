@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional
@@ -26,9 +27,17 @@ def _approx_tokens(text: str) -> int:
 
 @dataclass
 class SessionMemory:
-    """Bounded transcript with token-aware eviction of oldest turns."""
+    """Bounded transcript with token-aware eviction of oldest turns.
+
+    When ``session_id`` is set the transcript is persisted to disk under
+    ``<store_dir>/<session_id>.json`` so a previous session can be resumed by
+    passing the same id to a new :class:`Agent`.
+    """
+
     buffer: deque[Message] = field(default_factory=deque)
     max_tokens: int = 12000
+    session_id: Optional[str] = None
+    store_dir: str = ".sessions"
 
     def add(self, message: Message) -> None:
         self.buffer.append(message)
@@ -45,6 +54,47 @@ class SessionMemory:
 
     def clear(self) -> None:
         self.buffer.clear()
+
+    # ---- persistence ---------------------------------------------------
+
+    @property
+    def _path(self) -> str:
+        return os.path.join(self.store_dir, f"{self.session_id}.json")
+
+    def save(self) -> None:
+        """Persist the transcript to disk (no-op without a ``session_id``)."""
+        if not self.session_id:
+            return
+        os.makedirs(self.store_dir, exist_ok=True)
+        payload = {
+            "session_id": self.session_id,
+            "messages": [m.to_dict() for m in self.buffer],
+        }
+        with open(self._path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+
+    def load(self) -> bool:
+        """Load a previously saved transcript. Returns True if restored."""
+        if not self.session_id or not os.path.exists(self._path):
+            return False
+        with open(self._path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        self.buffer = deque(Message.from_dict(m) for m in payload.get("messages", []))
+        return True
+
+    @classmethod
+    def load_or_create(
+        cls,
+        session_id: Optional[str] = None,
+        store_dir: str = ".sessions",
+        max_tokens: int = 12000,
+    ) -> "SessionMemory":
+        """Return a session, restoring its transcript if ``session_id`` exists."""
+        if session_id is None:
+            session_id = uuid.uuid4().hex[:12]
+        mem = cls(session_id=session_id, store_dir=store_dir, max_tokens=max_tokens)
+        mem.load()
+        return mem
 
 
 class LongTermMemory:

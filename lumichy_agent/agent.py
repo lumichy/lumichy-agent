@@ -45,6 +45,8 @@ class Agent:
         skills_prompt: str = "",
         long_term: Optional[LongTermMemory] = None,
         session: Optional[SessionMemory] = None,
+        session_id: Optional[str] = None,
+        session_store_dir: str = ".sessions",
         approval_callback=default_approval_callback,
         verbose: bool = False,
         log_level: int = logging.INFO,
@@ -56,7 +58,18 @@ class Agent:
         self.use_planning = use_planning
         self.skills_prompt = skills_prompt
         self.long_term = long_term
+        # session_id lets a previous transcript be resumed; it takes precedence
+        # over an explicitly passed ``session`` object (which is still honored).
+        if session is None and (session_id is not None or session_store_dir):
+            session = SessionMemory.load_or_create(session_id, session_store_dir)
+        elif session is not None and session_id is not None and session.session_id is None:
+            # Tag an existing in-memory session with a persistent id.
+            session.session_id = session_id
+            session.store_dir = session_store_dir
+            session.load()
         self.session = session
+        # Expose the (possibly generated) id so callers can resume later.
+        self.session_id = self.session.session_id if self.session else session_id
         self.approval_callback = approval_callback
         self.tool_schemas = schemas()
         if self.long_term:
@@ -130,6 +143,10 @@ class Agent:
         return LlmRequest(messages=optimized, tools=schemas(), temperature=0.3)
 
     def run(self, user_input: str) -> AgentResult:
+        # Resume a previous session by replaying its persisted transcript.
+        if self.session is not None:
+            for m in self.session.messages():
+                self.ctx.add_message(m)
         self.ctx.add_message(Message(role="user", content=[ContentItem.text_item(user_input)]))
         if self.verbose:
             self.ctx.emit("user", prompt=user_input)
@@ -228,6 +245,8 @@ class Agent:
             events=self.ctx.events(),
         )
         self.ctx.emit("final", output=result.output)
+        if self.session is not None:
+            self.session.save()
         return result
 
     async def _connect_mcp(self) -> None:
@@ -272,6 +291,10 @@ class Agent:
             await self._disconnect_mcp()
 
     async def _arun_inner(self, user_input: str) -> AgentResult:
+        # Resume a previous session by replaying its persisted transcript.
+        if self.session is not None:
+            for m in self.session.messages():
+                self.ctx.add_message(m)
         self.ctx.add_message(Message(role="user", content=[ContentItem.text_item(user_input)]))
         if self.verbose:
             self.ctx.emit("user", prompt=user_input)
@@ -364,6 +387,8 @@ class Agent:
             events=self.ctx.events(),
         )
         self.ctx.emit("final", output=result.output)
+        if self.session is not None:
+            self.session.save()
         return result
 
     def _to_call(self, tc: dict) -> "object":

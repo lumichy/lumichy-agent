@@ -50,6 +50,34 @@ class Message:
         self.content.append(item)
         return self
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "role": self.role,
+            "name": self.name,
+            "content": [_content_to_dict(c) for c in self.content],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Message":
+        return cls(
+            role=data["role"],
+            name=data.get("name"),
+            content=[_content_from_dict(c) for c in data.get("content", [])],
+        )
+
+
+def _content_to_dict(c: ContentItem) -> dict[str, Any]:
+    if c.type == ContentType.TEXT:
+        return {"type": c.type.value, "text": c.text}
+    return {"type": c.type.value, "data": c.data}
+
+
+def _content_from_dict(d: dict[str, Any]) -> ContentItem:
+    ctype = ContentType(d["type"])
+    if ctype == ContentType.TEXT:
+        return ContentItem(type=ctype, text=d.get("text", ""))
+    return ContentItem(type=ctype, text=d.get("text", ""), data=d.get("data"))
+
 
 @dataclass
 class ToolCall:

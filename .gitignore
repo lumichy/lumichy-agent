@@ -23,6 +23,7 @@ env/
 .atlas_memory.json
 .lumichy_memory.json
 *.memory.json
+.sessions/
 
 # IDE
 .idea/

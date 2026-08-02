@@ -52,7 +52,10 @@ def cmd_chat(args: argparse.Namespace) -> None:
         long_term=long_term,
         verbose=args.verbose,
         mcp_config=args.mcp_config,
+        session_id=args.session,
     )
+    if agent.session_id:
+        print(f"[session: {agent.session_id}]")
     print(f"\nlumichy-agent> {args.message}\n")
     if args.async_mode:
         result = asyncio.run(agent.arun(args.message))
@@ -81,6 +84,7 @@ def main() -> None:
     p_chat.add_argument("--async", dest="async_mode", action="store_true", help="use async LLM calls")
     p_chat.add_argument("--verbose", action="store_true", help="log the agent's internal steps")
     p_chat.add_argument("--mcp-config", default=None, help="path to mcp.json; connect & register MCP tools")
+    p_chat.add_argument("--session", default=None, help="session id to resume (omit to start a new one)")
     p_chat.set_defaults(func=cmd_chat)
 
     p_eval = sub.add_parser("eval", help="Self-evaluate an answer")
