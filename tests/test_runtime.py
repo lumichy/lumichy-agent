@@ -105,3 +105,108 @@ async def test_session_resume_async(tmp_path):
     assert "turn one" in user_texts
     assert "turn two" in user_texts
 
+
+def test_long_term_memory_recall_and_forget():
+    """recall ranks by overlap; forget removes entries."""
+    from lumichy_agent.memory import LongTermMemory
+    import tempfile, os
+
+    d = tempfile.mkdtemp()
+    mem = LongTermMemory(path=os.path.join(d, "mem.json"))
+    mem.add("hobby", "User enjoys hiking in the mountains", tags=["preferences"])
+    mem.add("work", "User is a python developer building agents", tags=["job"])
+
+    items = mem.recall("what does the user like to do outdoors")
+    keys = [k for k, _, _ in items]
+    assert "hobby" in keys
+    # "hobby" should outrank "work" for an outdoors query.
+    assert keys.index("hobby") < keys.index("work")
+
+    assert mem.forget("hobby") is True
+    assert mem.forget("hobby") is False  # already gone
+    assert [k for k, _, _ in mem.recall("hiking")] == []
+
+
+def test_agent_registers_memory_tools(tmp_path):
+    """Agent with long_term auto-registers remember/recall/forget tools."""
+    from lumichy_agent.memory import LongTermMemory
+    from lumichy_agent.tools.registry import get_tool
+
+    mem = LongTermMemory(path=str(tmp_path / "mem.json"))
+    Agent(FakeProvider(), context=ExecutionContext(), long_term=mem)
+    for name in ("remember", "recall", "forget"):
+        assert get_tool(name) is not None
+
+
+def test_long_term_memory_with_embedder(tmp_path):
+    """A callable embed function enables cosine-based semantic recall."""
+    from lumichy_agent.memory import LongTermMemory
+
+    def fake_embed(text: str) -> list[float]:
+        # Deterministic toy embedding: one-hot-ish on a fixed vocabulary.
+        vocab = ["cat", "dog", "mountain", "python", "agent"]
+        return [1.0 if w in text.lower() else 0.0 for w in vocab]
+
+    mem = LongTermMemory(path=str(tmp_path / "mem.json"), embed=fake_embed)
+    mem.add("pet", "I have a cat at home", tags=["home"])
+    mem.add("job", "I write python agents for work", tags=["job"])
+
+    items = mem.recall("tell me about your cat")
+    keys = [k for k, _, _ in items]
+    assert keys[0] == "pet"  # cosine matches the cat dimension
+
+
+def test_embedder_adapter_normalises_to_single_text_fn(tmp_path):
+    """An Embedder-like instance passed to LongTermMemory is adapted to a
+    single-text callable, so the same provider can back memory and RAG."""
+    from lumichy_agent.memory import LongTermMemory
+    from lumichy_agent.embeddings import as_single_embed_fn
+
+    class StubEmbedder:
+        dim = 3
+
+        def embed(self, texts, task="retrieval.passage"):
+            return [[float(len(t)), 0.0, 0.0] for t in texts]
+
+    emb = StubEmbedder()
+    single = as_single_embed_fn(emb)
+    assert single("abc") == [3.0, 0.0, 0.0]
+
+    # LongTermMemory accepts the Embedder instance directly (not just a fn).
+    mem = LongTermMemory(path=str(tmp_path / "mem.json"), embed=emb)
+    mem.add("k", "hello world", tags=["x"])
+    assert "vec" in mem._data["k"]  # embedding stored as a vector
+
+
+def test_rag_vectorstore_with_embedder(tmp_path):
+    """VectorStore uses an Embedder for passage/query embeddings."""
+    from lumichy_agent.rag import VectorStore, build_index
+
+    class StubEmbedder:
+        dim = 2
+
+        def embed(self, texts, task="retrieval.passage"):
+            # passage vs query get deliberately different vectors to mirror
+            # provider task routing.
+            if task == "retrieval.query":
+                return [[1.0, 0.0] for _ in texts]
+            return [[0.0, 1.0] for _ in texts]
+
+    store = VectorStore(embedder=StubEmbedder())
+    store.add("Atlas is an autonomous agent framework")
+    store.add("The weather is sunny today")
+    hits = store.search("agent framework", top_k=1)
+    assert "Atlas" in hits[0]
+
+
+def test_rag_offline_fallback():
+    """Without an embedder, VectorStore still searches via bag-of-words."""
+    from lumichy_agent.rag import VectorStore
+
+    store = VectorStore()
+    store.add("the cat sat on the mat")
+    store.add("a dog ran in the park")
+    hits = store.search("cat mat", top_k=1)
+    assert "cat" in hits[0]
+
+

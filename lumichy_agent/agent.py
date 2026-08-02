@@ -20,9 +20,9 @@ from typing import Optional
 from .context import ExecutionContext, PendingToolCall, default_approval_callback
 from .llm import LlmProvider, LlmRequest
 from .mcp import connect_mcp_servers
-from .memory import ContextOptimizer, LongTermMemory, SessionMemory
+from .memory import ContextOptimizer, LongTermMemory, SessionMemory, make_memory_tools
 from .planning import Plan, Task, acreate_plan, areflect, create_plan, reflect
-from .tools.registry import all_tools, execute, execute_async, schemas
+from .tools.registry import all_tools, execute, execute_async, register, schemas
 from .types import AgentEventHandler, AgentEvent, AgentResult, ContentItem, ContentType, Message
 
 
@@ -72,8 +72,12 @@ class Agent:
         self.session_id = self.session.session_id if self.session else session_id
         self.approval_callback = approval_callback
         self.tool_schemas = schemas()
-        if self.long_term:
+        if self.long_term is not None:
             self.ctx.metadata["long_term"] = self.long_term
+            # Expose remember/recall/forget tools so the agent can manage
+            # its own long-term memory at runtime.
+            for spec in make_memory_tools(self.long_term):
+                register(spec)
 
         # MCP: a path to an mcp.json whose servers are connected and whose
         # tools are registered automatically at the start of arun().
@@ -128,9 +132,18 @@ class Agent:
         prompt = self.system_prompt
         if self.skills_prompt:
             prompt += "\n\n" + self.skills_prompt
-        if self.long_term and len(self.long_term):
-            recall = "\n".join(f"- {k}: {v}" for k, v, _ in self.long_term.search(""))
-            prompt += f"\n\nKnown memories:\n{recall}"
+        if self.long_term is not None and len(self.long_term):
+            # Retrieve memories relevant to the latest user input when present,
+            # otherwise fall back to listing everything.
+            query = ""
+            for m in reversed(self.ctx.messages):
+                if m.role == "user":
+                    query = m.text()
+                    break
+            items = self.long_term.recall(query, top_k=10) if query else list(self.long_term.search(""))
+            if items:
+                recall = "\n".join(f"- {k}: {v}" for k, v, _ in items)
+                prompt += f"\n\nRelevant long-term memories:\n{recall}"
         if self.verbose:
             self.ctx.emit("system", prompt=prompt)
         return Message(role="system", content=[ContentItem.text_item(prompt)])

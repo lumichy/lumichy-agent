@@ -13,7 +13,7 @@ import re
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Callable, Optional
 
 from ..types import Message
 
@@ -100,13 +100,24 @@ class SessionMemory:
 class LongTermMemory:
     """File-backed store. Each entry: key -> (value, tags).
 
-    Unlike scratch_agents' vector DB, this uses keyword/tag retrieval which
-    needs no external service and is fully offline.
+    Retrieval is semantic when an ``embed`` is supplied. ``embed`` accepts
+    either a plain ``Callable[[str], list[float]]`` (for a single text) or an
+    :class:`~lumichy_agent.embeddings.Embedder` instance (preferred — lets the
+    same provider power RAG too). Without one, it falls back to a lightweight
+    offline keyword/overlap scorer so it still works fully offline.
     """
 
-    def __init__(self, path: str = ".atlas_memory.json"):
+    def __init__(self, path: str = ".atlas_memory.json", embed: Optional[Any] = None):
         self.path = path
-        self._data: dict[str, dict[str, str]] = {}
+        # Normalise to a single-text embedding function regardless of input type.
+        if embed is not None and not callable(embed):
+            # Assume it's an Embedder-like instance.
+            from ..embeddings import as_single_embed_fn
+
+            self.embed: Optional[Callable[[str], list[float]]] = as_single_embed_fn(embed)
+        else:
+            self.embed = embed
+        self._data: dict[str, dict[str, Any]] = {}
         self.load()
 
     def load(self) -> None:
@@ -122,7 +133,13 @@ class LongTermMemory:
             json.dump(self._data, f, ensure_ascii=False, indent=2)
 
     def add(self, key: str, value: str, tags: Optional[list[str]] = None) -> None:
-        self._data[key] = {"value": value, "tags": ",".join(tags or [])}
+        entry: dict[str, Any] = {"value": value, "tags": ",".join(tags or [])}
+        if self.embed is not None:
+            try:
+                entry["vec"] = self.embed(f"{key}. {value}")
+            except Exception:  # noqa: BLE001
+                entry["vec"] = None
+        self._data[key] = entry
         self.save()
 
     def by_tag(self, tag: str) -> list[tuple[str, str, list[str]]]:
@@ -132,6 +149,14 @@ class LongTermMemory:
             if tag in t:
                 out.append((k, v["value"], t))
         return out
+
+    def forget(self, key: str) -> bool:
+        """Remove an entry by key. Returns True if something was removed."""
+        if key in self._data:
+            del self._data[key]
+            self.save()
+            return True
+        return False
 
     def search(self, query: str, tag: str = "") -> list[tuple[str, str, list[str]]]:
         q = query.lower()
@@ -145,8 +170,58 @@ class LongTermMemory:
                 out.append((k, v["value"], t))
         return out
 
+    def recall(self, query: str, top_k: int = 5, tag: str = "") -> list[tuple[str, str, list[str]]]:
+        """Return the ``top_k`` most relevant memories for ``query``.
+
+        Uses cosine similarity when embeddings are available, otherwise a
+        token-overlap score. Skips entries that share no overlap with the query.
+        """
+        q = query.lower().strip()
+        results: list[tuple[float, str, str, list[str]]] = []
+        q_tokens = set(re.findall(r"[a-z0-9]+", q))
+
+        # Embedding-based scoring when possible.
+        q_vec = None
+        if self.embed is not None and q:
+            try:
+                q_vec = self.embed(query)
+            except Exception:  # noqa: BLE001
+                q_vec = None
+
+        for k, v in self._data.items():
+            t = [x for x in v["tags"].split(",") if x]
+            if tag and tag not in t:
+                continue
+            score = 0.0
+            if q_vec is not None and v.get("vec"):
+                score = _cosine(q_vec, v["vec"])
+            elif q_tokens:
+                doc = (k + " " + v["value"]).lower()
+                d_tokens = set(re.findall(r"[a-z0-9]+", doc))
+                if q_tokens & d_tokens:
+                    score = len(q_tokens & d_tokens) / (len(q_tokens | d_tokens) or 1)
+            else:
+                # Empty query -> return everything (used to list all memories).
+                score = 1.0
+            if score > 0:
+                results.append((score, k, v["value"], t))
+
+        results.sort(key=lambda x: x[0], reverse=True)
+        return [(k, val, t) for _, k, val, t in results[:top_k]]
+
     def __len__(self) -> int:
         return len(self._data)
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    if na == 0 or nb == 0:
+        return 0.0
+    return dot / (na * nb)
 
 
 class ContextOptimizer:
@@ -169,3 +244,84 @@ class ContextOptimizer:
             total += cost
         kept.reverse()
         return system_msgs + kept
+
+
+def make_memory_tools(mem: Optional[LongTermMemory]) -> list:
+    """Build ``remember``/``recall``/``forget`` tool specs bound to ``mem``.
+
+    When ``mem`` is None the tools become safe no-ops so the agent never crashes
+    if long-term memory was not configured. Keys are auto-generated (UUID) for
+    ``remember`` unless the caller supplies one.
+    """
+    from ..tools.registry import ToolSpec
+
+    def _remember(value: str, tags: str = "", key: str = "") -> str:
+        if mem is None:
+            return "Long-term memory is disabled."
+        k = key.strip() or uuid.uuid4().hex[:10]
+        tag_list = [t.strip() for t in tags.split(",") if t.strip()]
+        mem.add(k, value, tag_list or None)
+        return f"Remembered as '{k}'" + (f" (tags: {tags})" if tags else "")
+
+    def _recall(query: str, top_k: int = 5) -> str:
+        if mem is None:
+            return "Long-term memory is disabled."
+        items = mem.recall(query, top_k=top_k)
+        if not items:
+            return "No relevant memories found."
+        return "\n".join(f"- {k}: {v}" for k, v, _ in items)
+
+    def _forget(key: str) -> str:
+        if mem is None:
+            return "Long-term memory is disabled."
+        ok = mem.forget(key)
+        return f"Forgot '{key}'." if ok else f"No memory with key '{key}'."
+
+    specs = [
+        ToolSpec(
+            name="remember",
+            description=(
+                "Store a durable fact the user shared (preferences, context, "
+                "decisions) so it is available in future sessions. Pass a short "
+                "key to overwrite later, or leave blank to auto-generate one."
+            ),
+            func=_remember,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "value": {"type": "string", "description": "the fact to remember"},
+                    "tags": {"type": "string", "description": "comma-separated tags (optional)"},
+                    "key": {"type": "string", "description": "optional explicit key (optional)"},
+                },
+                "required": ["value"],
+            },
+        ),
+        ToolSpec(
+            name="recall",
+            description=(
+                "Retrieve relevant long-term memories given a query. Use it "
+                "before answering questions that may depend on previously "
+                "stored facts."
+            ),
+            func=_recall,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "what to look up"},
+                    "top_k": {"type": "integer", "description": "max results (default 5)"},
+                },
+                "required": ["query"],
+            },
+        ),
+        ToolSpec(
+            name="forget",
+            description="Delete a long-term memory by its key.",
+            func=_forget,
+            parameters={
+                "type": "object",
+                "properties": {"key": {"type": "string", "description": "key to remove"}},
+                "required": ["key"],
+            },
+        ),
+    ]
+    return specs
