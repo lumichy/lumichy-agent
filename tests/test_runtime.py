@@ -1,0 +1,56 @@
+"""Tests for runtime primitives that don't require a live LLM.
+
+We use a fake provider to exercise the Agent state machine end-to-end.
+"""
+
+from lumichy_agent.agent import Agent, State
+from lumichy_agent.context import ExecutionContext
+from lumichy_agent.llm import LlmProvider, LlmRequest, LlmResponse
+from lumichy_agent.types import ContentItem, Message, ToolCall
+from lumichy_agent.tools.registry import register, ToolSpec
+
+
+class FakeProvider(LlmProvider):
+    """Returns a final answer on the first call, no tools."""
+
+    def __init__(self):
+        super().__init__("fake")
+
+    def complete(self, request: LlmRequest) -> LlmResponse:
+        return LlmResponse(content=[ContentItem.text_item("Hello from fake.")])
+
+    async def acomplete(self, request: LlmRequest) -> LlmResponse:
+        return LlmResponse(content=[ContentItem.text_item("Hello from async fake.")])
+
+
+def test_agent_runs_without_tools():
+    agent = Agent(FakeProvider(), context=ExecutionContext())
+    result = agent.run("hi")
+    assert result.output == "Hello from fake."
+    assert result.tool_calls == 0
+
+
+async def test_agent_aruns_without_tools():
+    agent = Agent(FakeProvider(), context=ExecutionContext())
+    result = await agent.arun("hi")
+    assert result.output == "Hello from async fake."
+    assert result.tool_calls == 0
+
+
+def test_state_enum():
+    assert State.THINK.value == "think"
+    assert State.FINAL.value == "final"
+
+
+def test_custom_tool_registration():
+    def greet(name: str) -> str:
+        return f"hi {name}"
+
+    spec = ToolSpec(name="greet", description="greet", func=greet,
+                    parameters={"type": "object", "properties": {"name": {"type": "string"}},
+                                "required": ["name"]})
+    register(spec)
+    from lumichy_agent.tools.registry import execute
+    from lumichy_agent.types import ToolCall
+    res = execute(ToolCall("g1", "greet", {"name": "lumichy"}), None)
+    assert res.output == "hi lumichy"

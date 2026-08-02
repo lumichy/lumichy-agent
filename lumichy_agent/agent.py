@@ -1,0 +1,345 @@
+"""Atlas agent runtime.
+
+The runtime is an explicit state machine rather than a single ReAct loop:
+
+    THINK -> (ACT -> OBSERVE)* -> REFLECT -> (THINK ... | FINAL)
+
+It supports optional planning, approval callbacks for dangerous tools, memory
+injection, and event streaming so callers can observe every transition.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import uuid
+from enum import Enum
+from typing import Optional
+
+from .context import ExecutionContext, PendingToolCall, default_approval_callback
+from .llm import LlmProvider, LlmRequest
+from .memory import ContextOptimizer, LongTermMemory, SessionMemory
+from .planning import Plan, Task, acreate_plan, areflect, create_plan, reflect
+from .tools.registry import all_tools, execute, schemas
+from .types import AgentEventHandler, AgentEvent, AgentResult, ContentItem, ContentType, Message
+
+
+class State(str, Enum):
+    THINK = "think"
+    ACT = "act"
+    OBSERVE = "observe"
+    REFLECT = "reflect"
+    FINAL = "final"
+
+
+class Agent:
+    def __init__(
+        self,
+        provider: LlmProvider,
+        *,
+        context: Optional[ExecutionContext] = None,
+        system_prompt: str = "You are Atlas, a helpful autonomous agent. Use tools when needed.",
+        use_planning: bool = False,
+        skills_prompt: str = "",
+        long_term: Optional[LongTermMemory] = None,
+        session: Optional[SessionMemory] = None,
+        approval_callback=default_approval_callback,
+        verbose: bool = False,
+        log_level: int = logging.INFO,
+    ):
+        self.provider = provider
+        self.ctx = context or ExecutionContext()
+        self.system_prompt = system_prompt
+        self.use_planning = use_planning
+        self.skills_prompt = skills_prompt
+        self.long_term = long_term
+        self.session = session
+        self.approval_callback = approval_callback
+        self.tool_schemas = schemas()
+        if self.long_term:
+            self.ctx.metadata["long_term"] = self.long_term
+
+        self.verbose = verbose
+        if verbose:
+            self._logger = logging.getLogger(f"lumichy_agent.Agent")
+            self._logger.setLevel(log_level)
+            if not self._logger.handlers:
+                _handler = logging.StreamHandler()
+                _handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s"))
+                self._logger.addHandler(_handler)
+            self.ctx.event_handlers.append(self._log_event)
+
+    def _log_event(self, ev: AgentEvent) -> None:
+        """Built-in verbose logger, attached to the context when ``verbose=True``.
+
+        Logs each runtime transition plus the system/user prompts so the
+        internal flow is observable without external instrumentation. Each line
+        is truncated to 200 characters to keep the output readable.
+        """
+
+        def _t(text: str) -> str:
+            text = str(text)
+            return text if len(text) <= 200 else text[:197] + "..."
+
+        if ev.kind == "system":
+            self._logger.info("SYSTEM  -> %s", _t(ev.data.get("prompt")))
+        elif ev.kind == "user":
+            self._logger.info("USER    -> %s", _t(ev.data.get("prompt")))
+        elif ev.kind == "think":
+            text = ev.data.get("text", "")
+            preview = text if text else "(no text, awaiting tool results)"
+            self._logger.info("THINK   -> %s", _t(preview))
+        elif ev.kind == "tool_call":
+            args = json.dumps(ev.data.get("args", {}), ensure_ascii=False)
+            self._logger.info("ACT     -> %s(%s)", ev.data.get("name"), _t(args))
+        elif ev.kind == "tool_result":
+            status = "ERROR" if ev.data.get("is_error") else "ok"
+            self._logger.info("OBSERVE -> %s = %s [%s]", ev.data.get("name"), _t(ev.data.get("output")), status)
+        elif ev.kind == "reflect":
+            self._logger.info("REFLECT -> %s", _t(ev.data.get("decision")))
+        elif ev.kind == "plan":
+            self._logger.info("PLAN    ->\n%s", _t(ev.data.get("plan")))
+        elif ev.kind == "final":
+            self._logger.info("FINAL   -> %s", _t(ev.data.get("output")))
+
+    def _system(self) -> Message:
+        prompt = self.system_prompt
+        if self.skills_prompt:
+            prompt += "\n\n" + self.skills_prompt
+        if self.long_term and len(self.long_term):
+            recall = "\n".join(f"- {k}: {v}" for k, v, _ in self.long_term.search(""))
+            prompt += f"\n\nKnown memories:\n{recall}"
+        if self.verbose:
+            self.ctx.emit("system", prompt=prompt)
+        return Message(role="system", content=[ContentItem.text_item(prompt)])
+
+    def _build_request(self) -> LlmRequest:
+        base = [self._system()] + self.ctx.messages
+        optimized = ContextOptimizer.optimize(base, budget_tokens=10000)
+        return LlmRequest(messages=optimized, tools=self.tool_schemas, temperature=0.3)
+
+    def run(self, user_input: str) -> AgentResult:
+        self.ctx.add_message(Message(role="user", content=[ContentItem.text_item(user_input)]))
+        if self.verbose:
+            self.ctx.emit("user", prompt=user_input)
+        if self.session:
+            self.session.add(self.ctx.messages[-1])
+
+        plan: Optional[Plan] = None
+        if self.use_planning:
+            plan = create_plan(self.provider, user_input)
+            self.ctx.emit("plan", plan=plan.render())
+            self.ctx.add_message(Message(role="system", content=[ContentItem.text_item(plan.render())]))
+
+        state = State.THINK
+        tool_calls = 0
+        tokens = 0
+        last_result = ""
+
+        for _ in range(self.ctx.max_iterations):
+            if state == State.THINK:
+                req = self._build_request()
+                resp = self.provider.complete(req)
+                tokens += resp.tokens_used
+                self.ctx.emit("think", text=resp.text())
+                assistant = Message(role="assistant", content=list(resp.content))
+                if resp.tool_calls:
+                    for tc in resp.tool_calls:
+                        call = self._to_call(tc)
+                        assistant.add(call.to_content())
+                        self.ctx.emit("tool_call", name=call.name, args=call.args)
+                        state = State.ACT
+                self.ctx.add_message(assistant)
+                if self.session:
+                    self.session.add(assistant)
+                if state != State.ACT:
+                    # No tool calls -> final answer.
+                    state = State.FINAL
+                    last_result = resp.text()
+                    break
+
+            elif state == State.ACT:
+                # Execute all queued tool calls from the last assistant message.
+                pending_calls = [c for c in self.ctx.messages[-1].content if c.type == ContentType.TOOL_CALL]
+                result_msg = Message(role="tool")
+                acted = False
+                for c in pending_calls:
+                    call = self._from_content(c)
+                    decision = self._authorize(call)
+                    if not decision:
+                        result_msg.add(ContentItem.tool_result(call.call_id, "Tool call denied by user.", is_error=True))
+                        continue
+                    res = execute(call, self.ctx)
+                    tool_calls += 1
+                    acted = True
+                    self.ctx.emit("tool_result", name=res.call_id, output=res.output, is_error=res.is_error)
+                    result_msg.add(res.to_content())
+                    last_result = res.output
+                if acted:
+                    self.ctx.add_message(result_msg)
+                    if self.session:
+                        self.session.add(result_msg)
+                state = State.OBSERVE
+
+            elif state == State.OBSERVE:
+                if plan:
+                    state = State.REFLECT
+                else:
+                    state = State.THINK
+
+            elif state == State.REFLECT:
+                decision = reflect(self.provider, plan, last_result)  # type: ignore[arg-type]
+                self.ctx.emit("reflect", decision=decision)
+                if decision.startswith("DONE"):
+                    state = State.FINAL
+                    final_req = self._build_request()
+                    final_resp = self.provider.complete(final_req)
+                    tokens += final_resp.tokens_used
+                    self.ctx.add_message(Message(role="assistant", content=list(final_resp.content)))
+                    last_result = final_resp.text()
+                    break
+                elif decision.startswith("FAIL"):
+                    last_result = "The goal could not be achieved."
+                    break
+                elif decision.startswith("REVISE:"):
+                    new_task = decision.split(":", 1)[1].strip()
+                    plan.tasks.insert(0, Task(description=new_task))
+                    state = State.THINK
+                else:
+                    # CONTINUE
+                    state = State.THINK
+
+        result = AgentResult(
+            output=last_result or "(no response)",
+            messages=list(self.ctx.messages),
+            tool_calls=tool_calls,
+            tokens_used=tokens,
+            events=self.ctx.events(),
+        )
+        self.ctx.emit("final", output=result.output)
+        return result
+
+    async def arun(self, user_input: str) -> AgentResult:
+        """Async variant of :meth:`run`.
+
+        LLM calls use the provider's native async client, and tool execution is
+        offloaded to a worker thread so the event loop stays responsive. The
+        behaviour and return value are identical to :meth:`run`.
+        """
+        self.ctx.add_message(Message(role="user", content=[ContentItem.text_item(user_input)]))
+        if self.verbose:
+            self.ctx.emit("user", prompt=user_input)
+        if self.session:
+            self.session.add(self.ctx.messages[-1])
+
+        plan: Optional[Plan] = None
+        if self.use_planning:
+            plan = await acreate_plan(self.provider, user_input)
+            self.ctx.emit("plan", plan=plan.render())
+            self.ctx.add_message(Message(role="system", content=[ContentItem.text_item(plan.render())]))
+
+        state = State.THINK
+        tool_calls = 0
+        tokens = 0
+        last_result = ""
+
+        for _ in range(self.ctx.max_iterations):
+            if state == State.THINK:
+                req = self._build_request()
+                resp = await self.provider.acomplete(req)
+                tokens += resp.tokens_used
+                self.ctx.emit("think", text=resp.text())
+                assistant = Message(role="assistant", content=list(resp.content))
+                if resp.tool_calls:
+                    for tc in resp.tool_calls:
+                        call = self._to_call(tc)
+                        assistant.add(call.to_content())
+                        self.ctx.emit("tool_call", name=call.name, args=call.args)
+                        state = State.ACT
+                self.ctx.add_message(assistant)
+                if self.session:
+                    self.session.add(assistant)
+                if state != State.ACT:
+                    state = State.FINAL
+                    last_result = resp.text()
+                    break
+
+            elif state == State.ACT:
+                pending_calls = [c for c in self.ctx.messages[-1].content if c.type == ContentType.TOOL_CALL]
+                result_msg = Message(role="tool")
+                acted = False
+                for c in pending_calls:
+                    call = self._from_content(c)
+                    decision = self._authorize(call)
+                    if not decision:
+                        result_msg.add(ContentItem.tool_result(call.call_id, "Tool call denied by user.", is_error=True))
+                        continue
+                    res = await asyncio.to_thread(execute, call, self.ctx)
+                    tool_calls += 1
+                    acted = True
+                    self.ctx.emit("tool_result", name=res.call_id, output=res.output, is_error=res.is_error)
+                    result_msg.add(res.to_content())
+                    last_result = res.output
+                if acted:
+                    self.ctx.add_message(result_msg)
+                    if self.session:
+                        self.session.add(result_msg)
+                state = State.OBSERVE
+
+            elif state == State.OBSERVE:
+                state = State.REFLECT if plan else State.THINK
+
+            elif state == State.REFLECT:
+                decision = await areflect(self.provider, plan, last_result)  # type: ignore[arg-type]
+                self.ctx.emit("reflect", decision=decision)
+                if decision.startswith("DONE"):
+                    state = State.FINAL
+                    final_req = self._build_request()
+                    final_resp = await self.provider.acomplete(final_req)
+                    tokens += final_resp.tokens_used
+                    self.ctx.add_message(Message(role="assistant", content=list(final_resp.content)))
+                    last_result = final_resp.text()
+                    break
+                elif decision.startswith("FAIL"):
+                    last_result = "The goal could not be achieved."
+                    break
+                elif decision.startswith("REVISE:"):
+                    new_task = decision.split(":", 1)[1].strip()
+                    plan.tasks.insert(0, Task(description=new_task))
+                    state = State.THINK
+                else:
+                    state = State.THINK
+
+        result = AgentResult(
+            output=last_result or "(no response)",
+            messages=list(self.ctx.messages),
+            tool_calls=tool_calls,
+            tokens_used=tokens,
+            events=self.ctx.events(),
+        )
+        self.ctx.emit("final", output=result.output)
+        return result
+
+    def _to_call(self, tc: dict) -> "object":
+        from .types import ToolCall
+        call_id = tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"
+        return ToolCall(call_id=call_id, name=tc["name"], args=tc.get("args", {}))
+
+    def _from_content(self, item: ContentItem):
+        from .types import ToolCall
+        return ToolCall(call_id=item.data["call_id"], name=item.data["name"], args=item.data["args"])
+
+    def _authorize(self, call) -> bool:
+        if self.ctx.is_approved(call):
+            return True
+        if self.ctx.is_rejected(call):
+            return False
+        spec = next((t for t in all_tools() if t.name == call.name), None)
+        if spec and not spec.dangerous:
+            return True
+        pending = PendingToolCall(call=call, context=self.ctx)
+        self.approval_callback(pending)
+        if pending.decided():
+            return pending.was_approved()
+        return False

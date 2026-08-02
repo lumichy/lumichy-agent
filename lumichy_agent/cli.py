@@ -1,0 +1,98 @@
+"""Command-line entry point for lumichy-agent.
+
+Usage:
+    lumichy-agent chat "your question"            # one-shot run
+    lumichy-agent chat "..." --plan               # enable planning + reflection
+    lumichy-agent eval question answer reference  # self-evaluate an answer
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import sys
+
+from dotenv import load_dotenv
+
+from . import Agent, ExecutionContext, build_provider
+from . import tools  # noqa: F401  ensure registry import
+from .memory import LongTermMemory
+from .skills import discover_skills, generate_skills_prompt
+from .eval import EvalCase, evaluate
+
+
+def _provider():
+    load_dotenv()
+    provider_name = os.environ.get("DEFAULT_PROVIDER", "openai")
+    model = os.environ.get("DEFAULT_MODEL")
+    return build_provider(provider_name, model)
+
+
+def _print_events(ctx: ExecutionContext) -> None:
+    for ev in ctx.events():
+        if ev.kind == "tool_result":
+            print(f"  [tool] {ev.data.get('name')}: {str(ev.data.get('output'))[:120]}")
+        elif ev.kind == "plan":
+            print(f"  [plan]\n{ev.data.get('plan')}")
+
+
+def cmd_chat(args: argparse.Namespace) -> None:
+    provider = _provider()
+    long_term = LongTermMemory(path=os.path.join(os.getcwd(), ".lumichy_memory.json"))
+    skills_dir = os.path.join(os.getcwd(), "skills")
+    skills = discover_skills(skills_dir)
+    skills_prompt = generate_skills_prompt(args.message, skills)
+
+    agent = Agent(
+        provider,
+        context=ExecutionContext(),
+        use_planning=args.plan,
+        skills_prompt=skills_prompt,
+        long_term=long_term,
+        verbose=args.verbose,
+    )
+    print(f"\nlumichy-agent> {args.message}\n")
+    if args.async_mode:
+        result = asyncio.run(agent.arun(args.message))
+    else:
+        result = agent.run(args.message)
+    _print_events(agent.ctx)
+    print(f"\nAnswer: {result.output}\n")
+    print(f"(tool calls: {result.tool_calls}, tokens: {result.tokens_used})")
+
+
+def cmd_eval(args: argparse.Namespace) -> None:
+    provider = _provider()
+    case = EvalCase(question=args.question, reference=args.reference or None)
+    score = evaluate(provider, case, args.answer)
+    print(f"Score: {score.score:.2f}")
+    print(f"Rationale: {score.rationale}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="lumichy-agent", description="lumichy-agent autonomous agent CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_chat = sub.add_parser("chat", help="Run the agent on a message")
+    p_chat.add_argument("message")
+    p_chat.add_argument("--plan", action="store_true", help="enable planning + reflection")
+    p_chat.add_argument("--async", dest="async_mode", action="store_true", help="use async LLM calls")
+    p_chat.add_argument("--verbose", action="store_true", help="log the agent's internal steps")
+    p_chat.set_defaults(func=cmd_chat)
+
+    p_eval = sub.add_parser("eval", help="Self-evaluate an answer")
+    p_eval.add_argument("question")
+    p_eval.add_argument("answer")
+    p_eval.add_argument("reference", nargs="?", default="")
+    p_eval.set_defaults(func=cmd_eval)
+
+    args = parser.parse_args()
+    try:
+        args.func(args)
+    except KeyboardInterrupt:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
