@@ -15,13 +15,14 @@ import json
 import logging
 import uuid
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 from .context import ExecutionContext, PendingToolCall, default_approval_callback
 from .llm import LlmProvider, LlmRequest
 from .mcp import connect_mcp_servers
 from .memory import ContextOptimizer, LongTermMemory, SessionMemory, make_memory_tools
 from .planning import Plan, Task, acreate_plan, areflect, create_plan, reflect
+from .rag_tools import build_context, make_rag_tools
 from .tools.registry import all_tools, execute, execute_async, register, schemas
 from .types import AgentEventHandler, AgentEvent, AgentResult, ContentItem, ContentType, Message
 
@@ -44,6 +45,7 @@ class Agent:
         use_planning: bool = False,
         skills_prompt: str = "",
         long_term: Optional[LongTermMemory] = None,
+        rag_store: Optional[Any] = None,
         session: Optional[SessionMemory] = None,
         session_id: Optional[str] = None,
         session_store_dir: str = ".sessions",
@@ -58,6 +60,13 @@ class Agent:
         self.use_planning = use_planning
         self.skills_prompt = skills_prompt
         self.long_term = long_term
+        self.rag_store = rag_store
+        if self.rag_store is not None:
+            # Expose the rag_search tool so the agent can query the local
+            # document index at runtime. ``is not None`` (not truthiness) guards
+            # against stores whose __len__ may be 0.
+            for spec in make_rag_tools(self.rag_store):
+                register(spec)
         # session_id lets a previous transcript be resumed; it takes precedence
         # over an explicitly passed ``session`` object (which is still honored).
         if session is None and (session_id is not None or session_store_dir):
@@ -132,18 +141,28 @@ class Agent:
         prompt = self.system_prompt
         if self.skills_prompt:
             prompt += "\n\n" + self.skills_prompt
+
+        # Latest user input drives both memory recall and RAG retrieval.
+        query = ""
+        for m in reversed(self.ctx.messages):
+            if m.role == "user":
+                query = m.text()
+                break
+
         if self.long_term is not None and len(self.long_term):
             # Retrieve memories relevant to the latest user input when present,
             # otherwise fall back to listing everything.
-            query = ""
-            for m in reversed(self.ctx.messages):
-                if m.role == "user":
-                    query = m.text()
-                    break
             items = self.long_term.recall(query, top_k=10) if query else list(self.long_term.search(""))
             if items:
                 recall = "\n".join(f"- {k}: {v}" for k, v, _ in items)
                 prompt += f"\n\nRelevant long-term memories:\n{recall}"
+        if self.rag_store is not None and query:
+            # Pre-inject the most relevant document chunks into the system
+            # prompt so the agent can answer grounded in local docs even before
+            # it decides to call rag_search explicitly.
+            ctx_block = build_context(self.rag_store, query, top_k=5)
+            if ctx_block:
+                prompt += f"\n\n{ctx_block}"
         if self.verbose:
             self.ctx.emit("system", prompt=prompt)
         return Message(role="system", content=[ContentItem.text_item(prompt)])

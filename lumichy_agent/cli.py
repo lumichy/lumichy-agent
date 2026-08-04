@@ -15,7 +15,7 @@ import sys
 
 from dotenv import load_dotenv
 
-from . import Agent, ExecutionContext, build_provider
+from . import Agent, ChromaStore, ExecutionContext, JinaEmbedder, build_provider
 from . import tools  # noqa: F401  ensure registry import
 from .memory import LongTermMemory
 from .skills import discover_skills, generate_skills_prompt
@@ -37,9 +37,22 @@ def _print_events(ctx: ExecutionContext) -> None:
             print(f"  [plan]\n{ev.data.get('plan')}")
 
 
+def _build_rag_store(args: argparse.Namespace):
+    """Construct a ChromaStore from CLI flags, or None if not requested."""
+    if not args.rag_index:
+        return None
+    try:
+        embedder = JinaEmbedder()
+    except ValueError as e:
+        print(f"[rag] error: {e}. Set JINA_API_KEY to use --rag-index.")
+        return None
+    return ChromaStore(embedder=embedder, persist_directory=args.rag_index)
+
+
 def cmd_chat(args: argparse.Namespace) -> None:
     provider = _provider()
     long_term = LongTermMemory(path=os.path.join(os.getcwd(), ".lumichy_memory.json"))
+    rag_store = _build_rag_store(args)
     skills_dir = os.path.join(os.getcwd(), "skills")
     skills = discover_skills(skills_dir)
     skills_prompt = generate_skills_prompt(args.message, skills)
@@ -50,6 +63,7 @@ def cmd_chat(args: argparse.Namespace) -> None:
         use_planning=args.plan,
         skills_prompt=skills_prompt,
         long_term=long_term,
+        rag_store=rag_store,
         verbose=args.verbose,
         mcp_config=args.mcp_config,
         session_id=args.session,
@@ -85,6 +99,7 @@ def main() -> None:
     p_chat.add_argument("--verbose", action="store_true", help="log the agent's internal steps")
     p_chat.add_argument("--mcp-config", default=None, help="path to mcp.json; connect & register MCP tools")
     p_chat.add_argument("--session", default=None, help="session id to resume (omit to start a new one)")
+    p_chat.add_argument("--rag-index", default=None, help="path to a chromadb index directory (enables rag_search)")
     p_chat.set_defaults(func=cmd_chat)
 
     p_eval = sub.add_parser("eval", help="Self-evaluate an answer")

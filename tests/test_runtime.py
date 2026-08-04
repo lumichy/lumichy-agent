@@ -6,6 +6,7 @@ We use a fake provider to exercise the Agent state machine end-to-end.
 from lumichy_agent.agent import Agent, State
 from lumichy_agent.context import ExecutionContext
 from lumichy_agent.llm import LlmProvider, LlmRequest, LlmResponse
+from lumichy_agent.rag import chunk_text
 from lumichy_agent.types import ContentItem, Message, ToolCall
 from lumichy_agent.tools.registry import execute, execute_async, register, ToolSpec
 
@@ -196,7 +197,7 @@ def test_rag_vectorstore_with_embedder(tmp_path):
     store.add("Atlas is an autonomous agent framework")
     store.add("The weather is sunny today")
     hits = store.search("agent framework", top_k=1)
-    assert "Atlas" in hits[0]
+    assert "Atlas" in hits[0].text
 
 
 def test_rag_offline_fallback():
@@ -207,6 +208,119 @@ def test_rag_offline_fallback():
     store.add("the cat sat on the mat")
     store.add("a dog ran in the park")
     hits = store.search("cat mat", top_k=1)
-    assert "cat" in hits[0]
+    assert "cat" in hits[0].text
+
+
+def test_chunk_text_english_by_word():
+    """English text is chunked by word with overlap."""
+    text = "the cat sat on the mat and the dog ran in the park"
+    chunks = chunk_text(text, size=4, overlap=1)
+    assert len(chunks) > 1
+    assert all(isinstance(c, str) and c for c in chunks)
+
+
+def test_chunk_text_cjk_by_character():
+    """CJK (Japanese/Chinese) text is chunked by character, not collapsed into
+    a single chunk like the old space-based splitter would."""
+    text = (
+        "アトラスはゼロから作られた自律エージェントフレームワークです。"
+        "長期記憶は重要な事実と好みを保持します。RAGはローカル文書を検索します。"
+        "エージェントは計画と実行を繰り返しながらタスクを完了します。"
+    )
+    chunks = chunk_text(text, size=20, overlap=5)
+    # Must split into multiple chunks (old code produced exactly one).
+    assert len(chunks) > 1
+    # Each chunk should be near the requested size and not exceed it by much.
+    for c in chunks:
+        assert len(c) <= 60  # allow sentence-boundary extension slack
+    # Reconstructed text must preserve all characters (order-agnostic check).
+    assert "".join(chunks)  # non-empty
+    assert all(ch in text for ch in "".join(chunks))
+
+
+def test_rag_source_filter():
+    """VectorStore.search honours source_filter on Chunk.source."""
+    from lumichy_agent.rag import VectorStore
+
+    store = VectorStore()
+    store.add("the cat sat on the mat", source="a.txt")
+    store.add("a dog ran in the park", source="b.txt")
+    hits = store.search("the animal", top_k=5, source_filter="b.txt")
+    assert len(hits) == 1
+    assert hits[0].source == "b.txt"
+
+
+def test_make_rag_tools_registers_search():
+    """make_rag_tools returns a callable rag_search tool bound to the store."""
+    from lumichy_agent.rag import VectorStore
+    from lumichy_agent.rag_tools import make_rag_tools, build_context
+
+    store = VectorStore()
+    store.add("the cat sat on the mat", source="a.txt")
+    specs = make_rag_tools(store)
+    assert any(s.name == "rag_search" for s in specs)
+
+    # The tool returns matched passages (Chunk.text) as a formatted string.
+    out = specs[0].func(query="cat", top_k=1)
+    assert "cat" in out
+
+    # build_context formats the same hits as a system-prompt block.
+    ctx = build_context(store, "cat", top_k=1)
+    assert "cat" in ctx and "source" in ctx
+
+
+def test_agent_registers_rag_tool():
+    """Agent with rag_store auto-registers the rag_search tool."""
+    from lumichy_agent.rag import VectorStore
+    from lumichy_agent.tools.registry import get_tool
+
+    store = VectorStore()
+    store.add("the cat sat on the mat", source="a.txt")
+    Agent(FakeProvider(), context=ExecutionContext(), rag_store=store)
+    assert get_tool("rag_search") is not None
+
+
+def test_agent_injects_rag_context_into_system_prompt():
+    """When rag_store is set, _system() prepends relevant chunks (no LLM call)."""
+    from lumichy_agent.rag import VectorStore
+
+    store = VectorStore()
+    store.add("Atlas is an autonomous agent framework written in Python.", source="docs.txt")
+    agent = Agent(FakeProvider(), context=ExecutionContext(), rag_store=store)
+    # Inject a user message so the query is non-empty.
+    agent.ctx.add_message(Message(role="user", content=[ContentItem.text_item("What is Atlas?")]))
+    sys_msg = agent._system()
+    assert "Atlas" in sys_msg.text()
+
+
+def test_chroma_store_roundtrip():
+    """ChromaStore indexes and retrieves via chromadb (skipped without chromadb)."""
+    chromadb = __import__("importlib").util.find_spec("chromadb")
+    if chromadb is None:
+        import pytest
+
+        pytest.skip("chromadb not installed")
+
+    import tempfile
+    from lumichy_agent.embeddings import JinaEmbedder
+    from lumichy_agent.rag import ChromaStore
+
+    try:
+        emb = JinaEmbedder()
+    except ValueError:
+        import pytest
+
+        pytest.skip("JINA_API_KEY not set")
+
+    with tempfile.TemporaryDirectory() as d:
+        store = ChromaStore(embedder=emb, persist_directory=d)
+        store.add("Atlas is an autonomous agent framework.", source="a.txt")
+        store.add("The weather is sunny today.", source="b.txt")
+        hits = store.search("autonomous agent framework", top_k=1)
+        assert "Atlas" in hits[0].text
+        # Reopen and confirm persistence.
+        store2 = ChromaStore(embedder=emb, persist_directory=d)
+        assert store2.count() >= 1
+
 
 

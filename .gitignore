@@ -24,6 +24,7 @@ env/
 .lumichy_memory.json
 *.memory.json
 .sessions/
+.rag_index/
 
 # IDE
 .idea/
@@ -38,3 +39,6 @@ Thumbs.db
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Temp
+tmp/

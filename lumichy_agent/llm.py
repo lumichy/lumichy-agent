@@ -12,6 +12,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from dotenv import load_dotenv
+
 from .types import ContentItem, ContentType, Message
 
 
@@ -249,6 +251,7 @@ class AnthropicProvider(LlmProvider):
 
 
 def build_provider(name: str, model: Optional[str] = None, base_url: Optional[str] = None) -> LlmProvider:
+    load_dotenv()  # ensure .env (API keys, DEFAULT_MODEL, etc.) is loaded
     name = (name or os.environ.get("DEFAULT_PROVIDER", "openai")).lower()
     # 互換エンドポイント (Tencent Coding Plan 等の OpenAI 互換 API) を環境変数から解決
     base_url = base_url or os.environ.get("DEFAULT_BASE_URL")

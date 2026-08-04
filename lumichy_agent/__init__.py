@@ -6,7 +6,8 @@ from .embeddings import JinaEmbedder, Embedder, make_embedder
 from .llm import LlmProvider, build_provider
 from .memory import LongTermMemory, SessionMemory
 from .planning import Plan, Task, create_plan
-from .rag import VectorStore, build_index, chunk_text, cosine
+from .rag import ChromaStore, VectorStore, build_index, chunk_text, cosine
+from .rag_tools import build_context, make_rag_tools
 from .tools import registry
 from .tools.builtins import *  # noqa: F401,F403  (register built-in tools)
 from .types import AgentResult, ContentItem, Message, ToolCall, ToolResult
@@ -19,9 +20,12 @@ __all__ = [
     "LongTermMemory",
     "SessionMemory",
     "VectorStore",
+    "ChromaStore",
     "build_index",
     "chunk_text",
     "cosine",
+    "build_context",
+    "make_rag_tools",
     "JinaEmbedder",
     "Embedder",
     "make_embedder",
