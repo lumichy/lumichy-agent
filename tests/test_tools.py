@@ -33,7 +33,7 @@ def test_rag_retrieval():
     store = VectorStore()
     store.add("lumichy-agent uses an event-driven runtime with a state machine.")
     hits = store.search("state machine runtime")
-    assert hits and "event-driven" in hits[0]
+    assert hits and "event-driven" in hits[0].text
 
 
 def test_long_term_memory(tmp_path):

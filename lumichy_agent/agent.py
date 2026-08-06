@@ -23,6 +23,7 @@ from .mcp import connect_mcp_servers
 from .memory import ContextOptimizer, LongTermMemory, SessionMemory, make_memory_tools
 from .planning import Plan, Task, acreate_plan, areflect, create_plan, reflect
 from .rag_tools import build_context, make_rag_tools
+from .skills import load_skill_catalog, resolve_skills
 from .tools.registry import all_tools, execute, execute_async, register, schemas
 from .types import AgentEventHandler, AgentEvent, AgentResult, ContentItem, ContentType, Message
 
@@ -44,6 +45,7 @@ class Agent:
         system_prompt: str = "You are Atlas, a helpful autonomous agent. Use tools when needed.",
         use_planning: bool = False,
         skills_prompt: str = "",
+        skills_dir: Optional[str] = None,
         long_term: Optional[LongTermMemory] = None,
         rag_store: Optional[Any] = None,
         session: Optional[SessionMemory] = None,
@@ -59,6 +61,11 @@ class Agent:
         self.system_prompt = system_prompt
         self.use_planning = use_planning
         self.skills_prompt = skills_prompt
+        # Load the skill catalog (name + description + triggers only) at init
+        # when a skills directory is provided. Bodies stay unloaded until run()
+        # resolves which skills actually apply to the query (Progressive
+        # Disclosure: cheap catalog now, full bodies only on demand).
+        self.skills = load_skill_catalog(skills_dir)
         self.long_term = long_term
         self.rag_store = rag_store
         if self.rag_store is not None:
@@ -148,6 +155,14 @@ class Agent:
             if m.role == "user":
                 query = m.text()
                 break
+
+        # Resolve skills at run time: pick the relevant ones for this query and
+        # disclose only their bodies (Progressive Disclosure). No LLM call (or a
+        # silent failure) leaves the static skills_prompt untouched.
+        if self.skills and query:
+            dynamic = resolve_skills(query, self.skills, self.provider)
+            if dynamic:
+                prompt += f"\n\n{dynamic}"
 
         if self.long_term is not None and len(self.long_term):
             # Retrieve memories relevant to the latest user input when present,

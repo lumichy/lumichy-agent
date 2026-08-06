@@ -323,4 +323,178 @@ def test_chroma_store_roundtrip():
         assert store2.count() >= 1
 
 
+# ---------------------------------------------------------------------------
+# Skill selection (LLM-based, Progressive Disclosure)
+# ---------------------------------------------------------------------------
+
+def _make_skill_files(tmp_path):
+    """Write two skill .md files and return the directory."""
+    d = tmp_path / "skills"
+    d.mkdir()
+    (d / "summarize.md").write_text(
+        "---\ndescription: Condense long text into a brief summary\ntriggers: [summarize, summary, tldr, condense]\n---\n"
+        "Summarize the given text into 3 bullets. Preserve key facts.",
+        encoding="utf-8",
+    )
+    (d / "web_research.md").write_text(
+        "---\ndescription: Search the web for up-to-date information\ntriggers: [research, search web, find online, latest news]\n---\n"
+        "Use web search to gather current sources before answering.",
+        encoding="utf-8",
+    )
+    return str(d)
+
+
+class _RouterProvider(FakeProvider):
+    """Pretends to be the LLM skill router: returns a JSON skill selection."""
+
+    def __init__(self, picked):
+        super().__init__()
+        self._picked = picked
+
+    def complete(self, request: LlmRequest) -> LlmResponse:
+        # Only the skill-selection call returns JSON; other calls are final text.
+        full = "\n".join(m.text() for m in request.messages)
+        if "skill router" in full:
+            return LlmResponse(content=[ContentItem.text_item(
+                '{"skills": ' + str(self._picked).replace("'", '"') + '}'
+            )])
+        return LlmResponse(content=[ContentItem.text_item("Hello from fake.")])
+
+
+def test_discover_skills_parses_front_matter(tmp_path):
+    """discover_skills reads name/description/triggers/body from markdown."""
+    from lumichy_agent.skills import discover_skills
+
+    d = _make_skill_files(tmp_path)
+    skills = discover_skills(d)
+    names = {s.name for s in skills}
+    assert names == {"summarize", "web_research"}
+    summ = next(s for s in skills if s.name == "summarize")
+    assert "Condense" in summ.description
+    assert "tldr" in summ.triggers
+    assert "bullets" in summ.body
+
+
+def test_select_skills_uses_llm_and_validates(tmp_path):
+    """select_skills asks the LLM and validates names against the catalog."""
+    from lumichy_agent.skills import discover_skills, select_skills
+
+    d = _make_skill_files(tmp_path)
+    skills = discover_skills(d)
+    provider = _RouterProvider(["summarize"])
+    picked = select_skills(provider, "please tldr this", skills)
+    assert picked == ["summarize"]
+
+
+def test_select_skills_drops_unknown_names(tmp_path):
+    """The LLM cannot invent skills not in the catalog."""
+    from lumichy_agent.skills import discover_skills, select_skills
+
+    d = _make_skill_files(tmp_path)
+    skills = discover_skills(d)
+    provider = _RouterProvider(["summarize", "nonexistent"])
+    picked = select_skills(provider, "anything", skills)
+    assert picked == ["summarize"]
+
+
+def test_build_skills_prompt_discloses_only_selected(tmp_path):
+    """Progressive Disclosure: only selected skill bodies enter the prompt."""
+    from lumichy_agent.skills import build_skills_prompt, discover_skills
+
+    d = _make_skill_files(tmp_path)
+    skills = discover_skills(d)
+    provider = _RouterProvider(["summarize"])
+    prompt = build_skills_prompt("please summarize", skills, provider=provider)
+    assert "Summarize the given text" in prompt          # selected body shown
+    assert "web search" not in prompt.lower()             # other body hidden
+
+
+def test_build_skills_prompt_falls_back_to_triggers(tmp_path):
+    """When the LLM selects nothing, the trigger heuristic still fires."""
+    from lumichy_agent.skills import build_skills_prompt, discover_skills
+
+    d = _make_skill_files(tmp_path)
+    skills = discover_skills(d)
+    # Router returns an empty list -> trigger fallback should match "tldr".
+    provider = _RouterProvider([])
+    prompt = build_skills_prompt("give me a tldr", skills, provider=provider)
+    assert "Summarize the given text" in prompt
+
+
+def test_build_skills_prompt_offline_no_provider(tmp_path):
+    """Without a provider, only the trigger heuristic is used (fully offline)."""
+    from lumichy_agent.skills import build_skills_prompt, discover_skills
+
+    d = _make_skill_files(tmp_path)
+    skills = discover_skills(d)
+    prompt = build_skills_prompt("find the latest news online", skills, provider=None)
+    assert "web search" in prompt.lower()
+
+    # No trigger and no provider -> empty (no disclosure).
+    none = build_skills_prompt("what is 2 + 2?", skills, provider=None)
+    assert none == ""
+
+
+def test_agent_injects_selected_skills_into_system_prompt(tmp_path):
+    """End-to-end: Agent(skills_dir=) resolves & discloses skills at run time."""
+    from lumichy_agent.skills import discover_skills
+
+    d = _make_skill_files(tmp_path)
+    skills = discover_skills(d)
+    provider = _RouterProvider(["web_research"])
+    # At init the catalog is loaded (bodies NOT yet in the system prompt).
+    agent = Agent(provider, context=ExecutionContext(), skills_dir=d)
+    assert agent.skills is not None
+    assert {s.name for s in agent.skills} == {"summarize", "web_research"}
+
+    # No user message yet -> catalog alone, no body disclosed.
+    base = agent._system().text()
+    assert "web search" not in base.lower()
+
+    # After a query that matches web_research, its body is disclosed.
+    agent.ctx.messages.append(Message(role="system", content=[ContentItem.text_item("ignored")]))
+    agent.ctx.messages.append(Message(role="user", content=[ContentItem.text_item("research the topic")]))
+    sys_msg = agent._system()
+    assert "web search" in sys_msg.text().lower()
+    assert "bullets" not in sys_msg.text().lower()  # summarize body not disclosed
+
+
+def test_agent_skips_skills_when_dir_unset():
+    """Without skills_dir, the Agent holds no catalog and discloses nothing."""
+    provider = FakeProvider()
+    agent = Agent(provider, context=ExecutionContext())
+    assert agent.skills is None
+    assert "Relevant skills" not in agent._system().text()
+
+
+def test_load_skill_catalog_returns_none_without_dir():
+    """load_skill_catalog returns None when no directory is provided."""
+    from lumichy_agent.skills import load_skill_catalog
+
+    assert load_skill_catalog(None) is None
+    assert load_skill_catalog("") is None
+
+
+def test_resolve_skills_discloses_only_selected(tmp_path):
+    """resolve_skills picks via LLM and loads only the chosen bodies."""
+    from lumichy_agent.skills import discover_skills, resolve_skills
+
+    d = _make_skill_files(tmp_path)
+    skills = discover_skills(d)
+    provider = _RouterProvider(["summarize"])
+    block = resolve_skills("please tldr this", skills, provider)
+    assert "Summarize the given text" in block
+    assert "web search" not in block.lower()
+
+
+def test_resolve_skills_trigger_fallback_without_provider(tmp_path):
+    """resolve_skills falls back to triggers when provider is None."""
+    from lumichy_agent.skills import discover_skills, resolve_skills
+
+    d = _make_skill_files(tmp_path)
+    skills = discover_skills(d)
+    block = resolve_skills("find the latest news online", skills, None)
+    assert "web search" in block.lower()
+
+
 

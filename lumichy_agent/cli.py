@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 from . import Agent, ChromaStore, ExecutionContext, JinaEmbedder, build_provider
 from . import tools  # noqa: F401  ensure registry import
 from .memory import LongTermMemory
-from .skills import discover_skills, generate_skills_prompt
+from .skills import discover_skills
 from .eval import EvalCase, evaluate
 
 
@@ -53,15 +53,19 @@ def cmd_chat(args: argparse.Namespace) -> None:
     provider = _provider()
     long_term = LongTermMemory(path=os.path.join(os.getcwd(), ".lumichy_memory.json"))
     rag_store = _build_rag_store(args)
-    skills_dir = os.path.join(os.getcwd(), "skills")
-    skills = discover_skills(skills_dir)
-    skills_prompt = generate_skills_prompt(args.message, skills)
+    skills_dir = args.skills_dir or os.path.join(os.getcwd(), "skills")
+    # Hand the skills directory to the Agent. It loads the catalog (name +
+    # description + triggers) at init and, during run(), uses the LLM to pick
+    # the relevant skills and disclose only their bodies (Progressive Disclosure).
+    catalog = discover_skills(skills_dir)
+    if catalog:
+        print(f"[skills] loaded catalog: {len(catalog)} skill(s) from {skills_dir}")
 
     agent = Agent(
         provider,
         context=ExecutionContext(),
         use_planning=args.plan,
-        skills_prompt=skills_prompt,
+        skills_dir=skills_dir if catalog else None,
         long_term=long_term,
         rag_store=rag_store,
         verbose=args.verbose,
@@ -100,6 +104,7 @@ def main() -> None:
     p_chat.add_argument("--mcp-config", default=None, help="path to mcp.json; connect & register MCP tools")
     p_chat.add_argument("--session", default=None, help="session id to resume (omit to start a new one)")
     p_chat.add_argument("--rag-index", default=None, help="path to a chromadb index directory (enables rag_search)")
+    p_chat.add_argument("--skills-dir", default=None, help="directory of skill .md files (default: ./skills)")
     p_chat.set_defaults(func=cmd_chat)
 
     p_eval = sub.add_parser("eval", help="Self-evaluate an answer")

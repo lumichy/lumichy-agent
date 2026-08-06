@@ -8,6 +8,7 @@ from .memory import LongTermMemory, SessionMemory
 from .planning import Plan, Task, create_plan
 from .rag import ChromaStore, VectorStore, build_index, chunk_text, cosine
 from .rag_tools import build_context, make_rag_tools
+from .skills import build_skills_prompt, catalog_prompt, discover_skills, load_skill_catalog, resolve_skills, select_skills
 from .tools import registry
 from .tools.builtins import *  # noqa: F401,F403  (register built-in tools)
 from .types import AgentResult, ContentItem, Message, ToolCall, ToolResult
@@ -26,6 +27,12 @@ __all__ = [
     "cosine",
     "build_context",
     "make_rag_tools",
+    "discover_skills",
+    "catalog_prompt",
+    "select_skills",
+    "build_skills_prompt",
+    "load_skill_catalog",
+    "resolve_skills",
     "JinaEmbedder",
     "Embedder",
     "make_embedder",
