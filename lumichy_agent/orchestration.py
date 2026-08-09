@@ -49,7 +49,7 @@ def child_description(agent: "Agent", index: int) -> str:
     return desc
 
 
-def _build_delegate_spec(child: "Agent", tool_name: str, desc: str) -> ToolSpec:
+def _build_delegate_spec(parent: "Agent", child: "Agent", tool_name: str, desc: str) -> ToolSpec:
     """Create a single ``delegate_to_<name>`` tool bound to one child agent.
 
     The tool is implemented as an async function so that multiple delegates can
@@ -58,6 +58,14 @@ def _build_delegate_spec(child: "Agent", tool_name: str, desc: str) -> ToolSpec:
 
     async def _delegate(task: str) -> str:
         try:
+            # Link the child's trace to the parent when tracing is enabled, so
+            # delegated runs are auditable as a hierarchy. The child reuses its
+            # own context (independent), but inherits parent_trace_id.
+            if getattr(parent.ctx, "trace_enabled", False):
+                child.ctx.trace_enabled = True
+                child.ctx.parent_trace_id = parent.ctx.trace_id
+                child.ctx.trace = None  # recreate with the linked parent
+                child.ctx.ensure_trace(agent_name=child.name or child.description or "child")
             # Children are fully independent; give the sub-task to the child's
             # own runtime. ``arun`` is used so the call is awaitable here.
             result = await child.arun(task)
@@ -100,4 +108,4 @@ def register_delegate_tools(parent: "Agent") -> None:
         name = agent_name(child, i)
         tool_name = f"delegate_to_{name}"
         desc = child_description(child, i)
-        register(_build_delegate_spec(child, tool_name, desc))
+        register(_build_delegate_spec(parent, child, tool_name, desc))

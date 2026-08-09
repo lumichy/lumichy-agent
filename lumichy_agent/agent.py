@@ -56,6 +56,7 @@ class Agent:
         dangerously_skip_permissions: bool = False,
         verbose: bool = False,
         log_level: int = logging.INFO,
+        trace: bool = False,
         mcp_config: Optional[str] = None,
         settings_path: Optional[str] = None,
         hooks_config: Optional[dict] = None,
@@ -167,6 +168,16 @@ class Agent:
                 self._logger.addHandler(_handler)
             self.ctx.event_handlers.append(self._log_event)
 
+        # --- tracing ---
+        # Enabling trace records every runtime transition and tool call into an
+        # AgentTrace keyed by trace_id, so runs can be audited afterwards.
+        # Children spawned via delegate_to_* inherit the parent's trace_id as
+        # their parent_trace_id (see _run_delegate in orchestration.py).
+        if trace:
+            self.ctx.trace_enabled = True
+            self.ctx.parent_trace_id = getattr(self, "parent_trace_id", None)
+            self.ctx.ensure_trace(agent_name=self.name or self.description or "agent")
+
     def _log_event(self, ev: AgentEvent) -> None:
         """Built-in verbose logger, attached to the context when ``verbose=True``.
 
@@ -234,7 +245,7 @@ class Agent:
             ctx_block = build_context(self.rag_store, query, top_k=5)
             if ctx_block:
                 prompt += f"\n\n{ctx_block}"
-        if self.verbose:
+        if self.verbose or self.ctx.trace_enabled:
             self.ctx.emit("system", prompt=prompt)
         return Message(role="system", content=[ContentItem.text_item(prompt)])
 
@@ -251,7 +262,7 @@ class Agent:
             for m in self.session.messages():
                 self.ctx.add_message(m)
         self.ctx.add_message(Message(role="user", content=[ContentItem.text_item(user_input)]))
-        if self.verbose:
+        if self.verbose or self.ctx.trace_enabled:
             self.ctx.emit("user", prompt=user_input)
         if self.session:
             self.session.add(self.ctx.messages[-1])
@@ -278,7 +289,12 @@ class Agent:
                     for tc in resp.tool_calls:
                         call = self._to_call(tc)
                         assistant.add(call.to_content())
-                        self.ctx.emit("tool_call", name=call.name, args=call.args)
+                        self.ctx.emit(
+                            "tool_call",
+                            name=call.name,
+                            args=call.args,
+                            span_id=call.call_id,
+                        )
                         state = State.ACT
                 self.ctx.add_message(assistant)
                 if self.session:
@@ -389,6 +405,8 @@ class Agent:
             tool_calls=tool_calls,
             tokens_used=tokens,
             events=self.ctx.events(),
+            trace_id=self.ctx.trace_id,
+            trace=self.ctx.trace,
         )
         self.ctx.emit("final", output=result.output)
         if self.session is not None:
@@ -442,7 +460,7 @@ class Agent:
             for m in self.session.messages():
                 self.ctx.add_message(m)
         self.ctx.add_message(Message(role="user", content=[ContentItem.text_item(user_input)]))
-        if self.verbose:
+        if self.verbose or self.ctx.trace_enabled:
             self.ctx.emit("user", prompt=user_input)
         if self.session:
             self.session.add(self.ctx.messages[-1])
@@ -469,7 +487,12 @@ class Agent:
                     for tc in resp.tool_calls:
                         call = self._to_call(tc)
                         assistant.add(call.to_content())
-                        self.ctx.emit("tool_call", name=call.name, args=call.args)
+                        self.ctx.emit(
+                            "tool_call",
+                            name=call.name,
+                            args=call.args,
+                            span_id=call.call_id,
+                        )
                         state = State.ACT
                 self.ctx.add_message(assistant)
                 if self.session:
@@ -564,6 +587,8 @@ class Agent:
             tool_calls=tool_calls,
             tokens_used=tokens,
             events=self.ctx.events(),
+            trace_id=self.ctx.trace_id,
+            trace=self.ctx.trace,
         )
         self.ctx.emit("final", output=result.output)
         if self.session is not None:

@@ -14,6 +14,7 @@ from .skills import build_skills_prompt, catalog_prompt, discover_skills, load_s
 from .tools import registry
 from .tools.builtins import *  # noqa: F401,F403  (register built-in tools)
 from .tools.sandbox import execute_python, bash  # noqa: F401  (register sandbox tools)
+from .trace import AgentTrace, TraceEvent
 from .types import AgentEvent, AgentEventHandler, AgentResult, ContentItem, Message, ToolCall, ToolResult
 
 __all__ = [
@@ -50,6 +51,8 @@ __all__ = [
     "AgentEvent",
     "AgentEventHandler",
     "AgentResult",
+    "AgentTrace",
+    "TraceEvent",
     "ContentItem",
     "Message",
     "ToolCall",

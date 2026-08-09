@@ -118,12 +118,15 @@ class AgentResult:
     tool_calls: int = 0
     tokens_used: int = 0
     events: list[AgentEvent] = field(default_factory=list)
+    trace_id: Optional[str] = None
+    trace: Optional[Any] = None  # AgentTrace (avoid import cycle)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "output": self.output,
             "tool_calls": self.tool_calls,
             "tokens_used": self.tokens_used,
+            "trace_id": self.trace_id,
         }
 
 
