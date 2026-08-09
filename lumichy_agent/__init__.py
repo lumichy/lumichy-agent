@@ -6,6 +6,7 @@ from .embeddings import JinaEmbedder, Embedder, make_embedder
 from .hooks import HookRunner, HookDef, HookGroup, HookOutcome, make_hook_handler
 from .llm import LlmProvider, build_provider
 from .memory import LongTermMemory, SessionMemory
+from .orchestration import agent_name, child_description, register_delegate_tools
 from .planning import Plan, Task, create_plan
 from .rag import ChromaStore, VectorStore, build_index, chunk_text, cosine
 from .rag_tools import build_context, make_rag_tools
@@ -23,6 +24,9 @@ __all__ = [
     "build_provider",
     "LongTermMemory",
     "SessionMemory",
+    "register_delegate_tools",
+    "agent_name",
+    "child_description",
     "VectorStore",
     "ChromaStore",
     "build_index",

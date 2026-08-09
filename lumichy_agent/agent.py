@@ -60,6 +60,13 @@ class Agent:
         settings_path: Optional[str] = None,
         hooks_config: Optional[dict] = None,
         code_execution: Optional[str] = None,
+        # --- multi-agent orchestration ---
+        name: Optional[str] = None,
+        description: str = "",
+        sub_agents: Optional[list] = None,
+        orchestrator: bool = False,
+        execution_mode: str = "auto",
+        max_delegation_depth: int = 5,
     ):
         self.provider = provider
         self.ctx = context or ExecutionContext()
@@ -91,7 +98,9 @@ class Agent:
         self.session = session
         # Expose the (possibly generated) id so callers can resume later.
         self.session_id = self.session.session_id if self.session else session_id
-        self.approval_callback = approval_callback
+        # Guard against callers passing None explicitly, which would otherwise
+        # override the default and crash _authorize with a TypeError.
+        self.approval_callback = approval_callback or default_approval_callback
         # When True, dangerous tools skip human approval entirely. Off by default
         # so the agent never executes risky actions without explicit consent.
         self.dangerously_skip_permissions = dangerously_skip_permissions
@@ -122,6 +131,19 @@ class Agent:
             # E2B backend itself, so callers never pass secrets into the Agent.
             enable_code_execution(code_execution, self.ctx.cwd)
         self.code_execution = code_execution
+        # --- multi-agent orchestration ---
+        self.name = name
+        self.description = description
+        self.sub_agents = list(sub_agents) if sub_agents else []
+        self.orchestrator = orchestrator
+        self.execution_mode = execution_mode
+        self.max_delegation_depth = max_delegation_depth
+        if self.orchestrator and self.sub_agents:
+            from .orchestration import register_delegate_tools
+
+            # Register one delegate_to_<name> tool per child so the parent's LLM
+            # can pick a specialist. Delegation depth is tracked per call.
+            register_delegate_tools(self)
         if self.long_term is not None:
             self.ctx.metadata["long_term"] = self.long_term
             # Expose remember/recall/forget tools so the agent can manage
@@ -271,6 +293,10 @@ class Agent:
                 # Execute all queued tool calls from the last assistant message.
                 pending_calls = [c for c in self.ctx.messages[-1].content if c.type == ContentType.TOOL_CALL]
                 result_msg = Message(role="tool")
+                # Run the tool executions themselves in parallel when the
+                # orchestrator requests it; approval/pre-tool hooks still run
+                # up front (sequentially) so blocked calls never execute.
+                to_run: list[Any] = []  # list of (call, denial_or_None)
                 for c in pending_calls:
                     call = self._from_content(c)
                     # PreToolUse hooks can block execution before any approval
@@ -298,11 +324,28 @@ class Agent:
                         self.ctx.emit("tool_result", name=call.call_id, output=msg, is_error=True)
                         result_msg.add(ContentItem.tool_result(call.call_id, msg, is_error=True))
                         continue
-                    res = execute(call, self.ctx)
-                    tool_calls += 1
-                    self.ctx.emit("tool_result", name=res.call_id, output=res.output, is_error=res.is_error)
-                    result_msg.add(res.to_content())
-                    last_result = res.output
+                    to_run.append(call)
+
+                if to_run:
+                    if self.execution_mode == "parallel" and len(to_run) > 1:
+                        # Parallel: run each approved tool on its own thread.
+                        from concurrent.futures import ThreadPoolExecutor
+
+                        def _run_one(call):
+                            res = execute(call, self.ctx)
+                            return res
+
+                        with ThreadPoolExecutor(max_workers=len(to_run)) as ex:
+                            results = list(ex.map(_run_one, to_run))
+                    else:
+                        results = [execute(call, self.ctx) for call in to_run]
+                    for res in results:
+                        tool_calls += 1
+                        self.ctx.emit(
+                            "tool_result", name=res.call_id, output=res.output, is_error=res.is_error
+                        )
+                        result_msg.add(res.to_content())
+                        last_result = res.output
                 # Always feed tool results (including denials) back to the model so
                 # it knows the call was blocked and must not claim success. Without
                 # this, a fully-denied turn leaves the model blind to the rejection.
@@ -439,6 +482,9 @@ class Agent:
             elif state == State.ACT:
                 pending_calls = [c for c in self.ctx.messages[-1].content if c.type == ContentType.TOOL_CALL]
                 result_msg = Message(role="tool")
+                # Approve/block up front (sequentially); only the executions run
+                # concurrently when parallel mode is requested.
+                to_run: list[Any] = []
                 for c in pending_calls:
                     call = self._from_content(c)
                     allowed, pre_reason = self._pre_tool_use_allowed(call)
@@ -464,11 +510,22 @@ class Agent:
                         self.ctx.emit("tool_result", name=call.call_id, output=msg, is_error=True)
                         result_msg.add(ContentItem.tool_result(call.call_id, msg, is_error=True))
                         continue
-                    res = await execute_async(call, self.ctx)
-                    tool_calls += 1
-                    self.ctx.emit("tool_result", name=res.call_id, output=res.output, is_error=res.is_error)
-                    result_msg.add(res.to_content())
-                    last_result = res.output
+                    to_run.append(call)
+
+                if to_run:
+                    if self.execution_mode == "parallel" and len(to_run) > 1:
+                        results = await asyncio.gather(
+                            *(execute_async(call, self.ctx) for call in to_run)
+                        )
+                    else:
+                        results = [await execute_async(call, self.ctx) for call in to_run]
+                    for res in results:
+                        tool_calls += 1
+                        self.ctx.emit(
+                            "tool_result", name=res.call_id, output=res.output, is_error=res.is_error
+                        )
+                        result_msg.add(res.to_content())
+                        last_result = res.output
                 # Always feed tool results (including denials) back to the model so
                 # it knows the call was blocked and must not claim success.
                 if result_msg.content:

@@ -36,6 +36,13 @@ class ToolSpec:
     def call(self, args: dict[str, Any]) -> str:
         try:
             result = self.func(**args)
+            if inspect.isawaitable(result):
+                # Coroutine tool functions (e.g. MCP tools, delegate_to_*)
+                # can't run on the sync path; drive a fresh event loop so
+                # synchronous ``Agent.run`` can invoke them too.
+                import asyncio
+
+                result = asyncio.run(result)
             return str(result)
         except TypeError as e:
             # Missing/extra argument -- report instead of crashing the loop.
