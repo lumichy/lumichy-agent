@@ -1,8 +1,9 @@
 """Atlas Agent public API."""
 
 from .agent import Agent
-from .context import ExecutionContext
+from .context import ExecutionContext, PendingToolCall
 from .embeddings import JinaEmbedder, Embedder, make_embedder
+from .hooks import HookRunner, HookDef, HookGroup, HookOutcome, make_hook_handler
 from .llm import LlmProvider, build_provider
 from .memory import LongTermMemory, SessionMemory
 from .planning import Plan, Task, create_plan
@@ -11,11 +12,12 @@ from .rag_tools import build_context, make_rag_tools
 from .skills import build_skills_prompt, catalog_prompt, discover_skills, load_skill_catalog, resolve_skills, select_skills
 from .tools import registry
 from .tools.builtins import *  # noqa: F401,F403  (register built-in tools)
-from .types import AgentResult, ContentItem, Message, ToolCall, ToolResult
+from .types import AgentEvent, AgentEventHandler, AgentResult, ContentItem, Message, ToolCall, ToolResult
 
 __all__ = [
     "Agent",
     "ExecutionContext",
+    "PendingToolCall",
     "LlmProvider",
     "build_provider",
     "LongTermMemory",
@@ -40,9 +42,16 @@ __all__ = [
     "Task",
     "create_plan",
     "registry",
+    "AgentEvent",
+    "AgentEventHandler",
     "AgentResult",
     "ContentItem",
     "Message",
     "ToolCall",
     "ToolResult",
+    "HookRunner",
+    "HookDef",
+    "HookGroup",
+    "HookOutcome",
+    "make_hook_handler",
 ]

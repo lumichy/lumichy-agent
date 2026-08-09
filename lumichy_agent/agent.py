@@ -18,6 +18,7 @@ from enum import Enum
 from typing import Any, Optional
 
 from .context import ExecutionContext, PendingToolCall, default_approval_callback
+from .hooks import HookRunner, make_hook_handler
 from .llm import LlmProvider, LlmRequest
 from .mcp import connect_mcp_servers
 from .memory import ContextOptimizer, LongTermMemory, SessionMemory, make_memory_tools
@@ -52,9 +53,12 @@ class Agent:
         session_id: Optional[str] = None,
         session_store_dir: str = ".sessions",
         approval_callback=default_approval_callback,
+        dangerously_skip_permissions: bool = False,
         verbose: bool = False,
         log_level: int = logging.INFO,
         mcp_config: Optional[str] = None,
+        settings_path: Optional[str] = None,
+        hooks_config: Optional[dict] = None,
     ):
         self.provider = provider
         self.ctx = context or ExecutionContext()
@@ -87,6 +91,23 @@ class Agent:
         # Expose the (possibly generated) id so callers can resume later.
         self.session_id = self.session.session_id if self.session else session_id
         self.approval_callback = approval_callback
+        # When True, dangerous tools skip human approval entirely. Off by default
+        # so the agent never executes risky actions without explicit consent.
+        self.dangerously_skip_permissions = dangerously_skip_permissions
+
+        # Built-in hook runner: loads hook definitions from a Claude Code-style
+        # settings file (or an explicit dict) and runs them on lifecycle events
+        # (PreToolUse / PostToolUse / Stop / UserPromptSubmit / ...). The runner
+        # is registered as an internal event handler so every emitted event can
+        # trigger its configured commands. PreToolUse blocking is handled
+        # separately in _authorize so it can stop a tool before it executes.
+        if hooks_config is not None:
+            self.hooks = HookRunner(hooks_config)
+        elif settings_path is not None:
+            self.hooks = HookRunner.from_file(settings_path)
+        else:
+            self.hooks = HookRunner()
+        self.ctx.event_handlers.append(make_hook_handler(self.hooks))
         self.tool_schemas = schemas()
         if self.long_term is not None:
             self.ctx.metadata["long_term"] = self.long_term
@@ -237,20 +258,42 @@ class Agent:
                 # Execute all queued tool calls from the last assistant message.
                 pending_calls = [c for c in self.ctx.messages[-1].content if c.type == ContentType.TOOL_CALL]
                 result_msg = Message(role="tool")
-                acted = False
                 for c in pending_calls:
                     call = self._from_content(c)
+                    # PreToolUse hooks can block execution before any approval
+                    # logic runs.
+                    allowed, pre_reason = self._pre_tool_use_allowed(call)
+                    if not allowed:
+                        msg = (
+                            f"The tool call {call.name} was blocked by a PreToolUse "
+                            f"hook ({pre_reason}) and was NOT executed. The operation "
+                            f"failed; no file was created or changed. You MUST tell the "
+                            f"user the action was blocked and never claim it succeeded."
+                        )
+                        self.ctx.emit("tool_result", name=call.call_id, output=msg, is_error=True)
+                        result_msg.add(ContentItem.tool_result(call.call_id, msg, is_error=True))
+                        self.ctx.deny(call.call_id)
+                        continue
                     decision = self._authorize(call)
                     if not decision:
-                        result_msg.add(ContentItem.tool_result(call.call_id, "Tool call denied by user.", is_error=True))
+                        msg = (
+                            f"The tool call {call.name} was denied by the approval "
+                            f"hook and was NOT executed. The operation failed; no file "
+                            f"was created or changed. You MUST tell the user the action "
+                            f"was blocked and never claim it succeeded."
+                        )
+                        self.ctx.emit("tool_result", name=call.call_id, output=msg, is_error=True)
+                        result_msg.add(ContentItem.tool_result(call.call_id, msg, is_error=True))
                         continue
                     res = execute(call, self.ctx)
                     tool_calls += 1
-                    acted = True
                     self.ctx.emit("tool_result", name=res.call_id, output=res.output, is_error=res.is_error)
                     result_msg.add(res.to_content())
                     last_result = res.output
-                if acted:
+                # Always feed tool results (including denials) back to the model so
+                # it knows the call was blocked and must not claim success. Without
+                # this, a fully-denied turn leaves the model blind to the rejection.
+                if result_msg.content:
                     self.ctx.add_message(result_msg)
                     if self.session:
                         self.session.add(result_msg)
@@ -383,20 +426,39 @@ class Agent:
             elif state == State.ACT:
                 pending_calls = [c for c in self.ctx.messages[-1].content if c.type == ContentType.TOOL_CALL]
                 result_msg = Message(role="tool")
-                acted = False
                 for c in pending_calls:
                     call = self._from_content(c)
+                    allowed, pre_reason = self._pre_tool_use_allowed(call)
+                    if not allowed:
+                        msg = (
+                            f"The tool call {call.name} was blocked by a PreToolUse "
+                            f"hook ({pre_reason}) and was NOT executed. The operation "
+                            f"failed; no file was created or changed. You MUST tell the "
+                            f"user the action was blocked and never claim it succeeded."
+                        )
+                        self.ctx.emit("tool_result", name=call.call_id, output=msg, is_error=True)
+                        result_msg.add(ContentItem.tool_result(call.call_id, msg, is_error=True))
+                        self.ctx.deny(call.call_id)
+                        continue
                     decision = self._authorize(call)
                     if not decision:
-                        result_msg.add(ContentItem.tool_result(call.call_id, "Tool call denied by user.", is_error=True))
+                        msg = (
+                            f"The tool call {call.name} was denied by the approval "
+                            f"hook and was NOT executed. The operation failed; no file "
+                            f"was created or changed. You MUST tell the user the action "
+                            f"was blocked and never claim it succeeded."
+                        )
+                        self.ctx.emit("tool_result", name=call.call_id, output=msg, is_error=True)
+                        result_msg.add(ContentItem.tool_result(call.call_id, msg, is_error=True))
                         continue
                     res = await execute_async(call, self.ctx)
                     tool_calls += 1
-                    acted = True
                     self.ctx.emit("tool_result", name=res.call_id, output=res.output, is_error=res.is_error)
                     result_msg.add(res.to_content())
                     last_result = res.output
-                if acted:
+                # Always feed tool results (including denials) back to the model so
+                # it knows the call was blocked and must not claim success.
+                if result_msg.content:
                     self.ctx.add_message(result_msg)
                     if self.session:
                         self.session.add(result_msg)
@@ -447,6 +509,25 @@ class Agent:
         from .types import ToolCall
         return ToolCall(call_id=item.data["call_id"], name=item.data["name"], args=item.data["args"])
 
+    def _pre_tool_use_allowed(self, call) -> tuple[bool, str]:
+        """Run PreToolUse hooks; return (allowed, reason).
+
+        Hook commands receive the tool name/args on stdin and may print
+        ``{"permissionDecision": "deny", "permissionReason": "..."}`` to block
+        the call. A blocked call is treated exactly like an approval denial.
+        """
+        if not self.hooks.has_hooks_for("PreToolUse"):
+            return True, ""
+        outcomes = self.hooks.run(
+            "PreToolUse",
+            {"tool_name": call.name, "tool_input": call.args, "call_id": call.call_id},
+        )
+        for o in outcomes:
+            if o.blocked:
+                reason = o.reason or "blocked by PreToolUse hook"
+                return False, reason
+        return True, ""
+
     def _authorize(self, call) -> bool:
         if self.ctx.is_approved(call):
             return True
@@ -455,8 +536,39 @@ class Agent:
         spec = next((t for t in all_tools() if t.name == call.name), None)
         if spec and not spec.dangerous:
             return True
+        # Dangerous tools need human approval. When dangerously_skip_permissions
+        # is set, bypass approval entirely (use with care).
+        if self.dangerously_skip_permissions:
+            return True
         pending = PendingToolCall(call=call, context=self.ctx)
         self.approval_callback(pending)
         if pending.decided():
+            # External callback made a decision; honor it.
             return pending.was_approved()
+        # No external decision -> fall back to the built-in interactive prompt
+        # so dangerous tools still require a human unless explicitly skipped.
+        return self._prompt_approval(pending)
+
+    def _prompt_approval(self, pending: PendingToolCall) -> bool:
+        """Built-in human approval prompt used when no external callback decides.
+
+        Prints the dangerous tool call and asks the user at the console. Returns
+        True only when the user explicitly types an affirmative answer.
+        """
+        call = pending.call
+        print(f"\n[APPROVAL REQUIRED] dangerous tool: {call.name}")
+        if call.args:
+            pretty = json.dumps(call.args, ensure_ascii=False)
+            preview = pretty if len(pretty) <= 300 else pretty[:297] + "..."
+            print(f"   args: {preview}")
+        try:
+            answer = input("   Allow this action? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer in {"y", "yes"}:
+            pending.approve()
+            print(f"   [APPROVED] {call.name}")
+            return True
+        pending.reject()
+        print(f"   [DENIED] {call.name}")
         return False
