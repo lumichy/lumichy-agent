@@ -59,6 +59,7 @@ class Agent:
         mcp_config: Optional[str] = None,
         settings_path: Optional[str] = None,
         hooks_config: Optional[dict] = None,
+        code_execution: Optional[str] = None,
     ):
         self.provider = provider
         self.ctx = context or ExecutionContext()
@@ -109,6 +110,18 @@ class Agent:
             self.hooks = HookRunner()
         self.ctx.event_handlers.append(make_hook_handler(self.hooks))
         self.tool_schemas = schemas()
+
+        # Sandboxed code execution (execute_python / bash tools). The tools are
+        # registered as dangerous, so they flow through the same approval/hook
+        # pipeline as other risky tools. A backend is enabled here only when
+        # requested; otherwise the tools report they are disabled.
+        if code_execution is not None:
+            from .tools.sandbox import enable_code_execution
+
+            # The E2B API key is read from the environment (E2B_API_KEY) by the
+            # E2B backend itself, so callers never pass secrets into the Agent.
+            enable_code_execution(code_execution, self.ctx.cwd)
+        self.code_execution = code_execution
         if self.long_term is not None:
             self.ctx.metadata["long_term"] = self.long_term
             # Expose remember/recall/forget tools so the agent can manage

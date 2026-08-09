@@ -14,9 +14,30 @@ from typing import Optional
 from .registry import tool
 
 
+def _sandbox_backend():
+    """Return the active sandbox backend, or None if code execution is off.
+
+    When a backend is enabled (``code_execution`` was set on the Agent), file
+    tools operate inside that backend's filesystem so ``write_file`` results
+    are visible to ``execute_python``/``bash``. Without a backend the tools use
+    the local filesystem rooted at the working directory.
+    """
+    try:
+        from .sandbox import _backend
+
+        return _backend()
+    except Exception:  # noqa: BLE001 - backend disabled
+        return None
+
+
 @tool(name="calculator", description="Evaluate a single-line arithmetic expression safely. Example: '2**10 + sqrt(144)'.")
 def calculator(expression: str) -> str:
-    """Compute a basic arithmetic expression (no imports, no names)."""
+    """Compute a basic arithmetic expression (no imports, no names).
+
+    Args:
+        expression: A single-line arithmetic expression using digits and
+            + - * / % ( ) ^ operators, e.g. "2**10 + 144".
+    """
     allowed = set("0123456789.+-*/%() ")
     if not all(c in allowed or c.isspace() for c in expression):
         return "Error: only digits and + - * / % ( ) ^ are allowed"
@@ -31,7 +52,11 @@ def calculator(expression: str) -> str:
 
 @tool(name="web_search", description="Search the web via Tavily and return the top results as text.", dangerous=False)
 def web_search(query: str, ctx=None) -> str:
-    """Run a web search. Requires TAVILY_API_KEY."""
+    """Run a web search. Requires TAVILY_API_KEY.
+
+    Args:
+        query: The search query string to look up on the web.
+    """
     try:
         from tavily import TavilyClient
     except ImportError:
@@ -52,7 +77,16 @@ def web_search(query: str, ctx=None) -> str:
 
 @tool(name="read_file", description="Read a UTF-8 text file relative to the working directory.")
 def read_file(path: str, ctx=None) -> str:
-    """Return the contents of a file."""
+    """Return the contents of a file.
+
+    Args:
+        path: The relative or absolute path to the file to read.
+    """
+    # When a sandbox backend is active, read from the backend's filesystem so
+    # files created there (e.g. by execute_python) are visible here.
+    backend = _sandbox_backend()
+    if backend is not None:
+        return backend.read_file(path)
     base = ctx.cwd if ctx else os.getcwd()
     full = os.path.join(base, path)
     try:
@@ -64,7 +98,17 @@ def read_file(path: str, ctx=None) -> str:
 
 @tool(name="write_file", description="Write text to a file (overwrites). Returns the path written.", dangerous=True)
 def write_file(path: str, content: str, ctx=None) -> str:
-    """Write content to a file."""
+    """Write content to a file, overwriting any existing file.
+
+    Args:
+        path: The relative or absolute path of the file to write.
+        content: The full text content to write into the file.
+    """
+    # With a sandbox backend, write inside the backend so execute_python/bash
+    # can access the file in the same space.
+    backend = _sandbox_backend()
+    if backend is not None:
+        return backend.write_file(path, content)
     base = ctx.cwd if ctx else os.getcwd()
     full = os.path.join(base, path)
     os.makedirs(os.path.dirname(full) or ".", exist_ok=True)
@@ -75,7 +119,15 @@ def write_file(path: str, content: str, ctx=None) -> str:
 
 @tool(name="list_directory", description="List files and folders in a directory (defaults to working dir).")
 def list_directory(path: str = ".", ctx=None) -> str:
-    """List a directory's entries."""
+    """List a directory's entries.
+
+    Args:
+        path: The relative or absolute directory path to list.
+            Defaults to the working directory.
+    """
+    backend = _sandbox_backend()
+    if backend is not None:
+        return backend.list_directory(path)
     base = ctx.cwd if ctx else os.getcwd()
     full = os.path.join(base, path)
     try:
@@ -87,7 +139,16 @@ def list_directory(path: str = ".", ctx=None) -> str:
 
 @tool(name="search_files", description="Search file contents for a regex pattern under a directory.")
 def search_files(pattern: str, path: str = ".", ctx=None) -> str:
-    """Grep-like content search across text files."""
+    """Grep-like content search across text files.
+
+    Args:
+        pattern: A regular expression pattern to search for in file contents.
+        path: The relative or absolute directory to search under.
+            Defaults to the working directory.
+    """
+    backend = _sandbox_backend()
+    if backend is not None:
+        return backend.search_files(pattern, path)
     base = ctx.cwd if ctx else os.getcwd()
     root = os.path.join(base, path)
     regex = re.compile(pattern)

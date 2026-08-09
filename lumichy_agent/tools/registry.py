@@ -59,8 +59,73 @@ class ToolSpec:
 _REGISTRY: dict[str, ToolSpec] = {}
 
 
+def _docstring_param_descriptions(doc: str) -> dict[str, str]:
+    """Parse parameter descriptions from a Google- or NumPy-style docstring.
+
+    Recognises ``Args:``/``Arguments:`` (Google) and ``Parameters:``
+    (NumPy) sections and maps each ``name: description`` / ``name`` line to a
+    {name: description} dict. Multi-line descriptions are joined. Returns an
+    empty dict when the docstring has no such section.
+    """
+    if not doc:
+        return {}
+    lines = doc.splitlines()
+    section_names = {"args:", "arguments:", "parameters:"}
+    in_section = False
+    param_descs: dict[str, str] = {}
+    current_name: Optional[str] = None
+    current_desc: list[str] = []
+    for raw in lines:
+        stripped = raw.strip()
+        low = stripped.lower()
+        if low in section_names:
+            in_section = True
+            continue
+        if not in_section:
+            # End a section on a new non-indented heading (e.g. Returns:, Raises:).
+            if stripped and not stripped[0].isspace() and ":" in stripped and len(stripped) < 40:
+                if current_name:
+                    param_descs[current_name] = " ".join(current_desc).strip()
+                    current_name, current_desc = None, []
+                in_section = False
+            continue
+        if not stripped:
+            continue
+        # A parameter line is an indented "name: description" (Google) or a
+        # bare indented "name" (NumPy). A continuation line (a sentence with no
+        # leading parameter name) is appended to the current parameter's
+        # description instead of starting a new one.
+        indent = len(raw) - len(raw.lstrip())
+        param_name = ""
+        if indent > 0:
+            head, sep, _ = stripped.partition(":")
+            if sep and " " not in head.strip():
+                # Google style: "name: description" (no space inside the name).
+                param_name = head.strip().split("(")[0].strip()
+            elif not sep and not any(ch in stripped for ch in (" ", "e.g.", "(")):
+                # NumPy style: bare "name" on its own indented line.
+                param_name = stripped.strip()
+        is_param_line = bool(param_name) and not low.startswith(
+            ("returns:", "raises:", "yields:", "examples:")
+        )
+        if is_param_line:
+            # Flush the previous parameter's accumulated description.
+            if current_name:
+                param_descs[current_name] = " ".join(current_desc).strip()
+            _, _, desc_part = stripped.partition(":")
+            current_name = param_name
+            current_desc = [desc_part.strip()] if desc_part.strip() else []
+        elif current_name and indent > 0:
+            # Continuation line of the current parameter's description.
+            current_desc.append(stripped)
+    if current_name:
+        param_descs[current_name] = " ".join(current_desc).strip()
+    return {k: v for k, v in param_descs.items() if v}
+
+
 def _infer_schema(func: Callable[..., str]) -> dict[str, Any]:
     sig = inspect.signature(func)
+    docs = _docstring_param_descriptions(func.__doc__ or "")
     props: dict[str, Any] = {}
     required: list[str] = []
     for pname, param in sig.parameters.items():
@@ -76,7 +141,8 @@ def _infer_schema(func: Callable[..., str]) -> dict[str, Any]:
             py_type = "boolean"
         elif annotation in (list, dict) or getattr(annotation, "__origin__", None) in (list, dict):
             py_type = "string"  # passed as JSON string
-        props[pname] = {"type": py_type, "description": f"parameter {pname}"}
+        description = docs.get(pname) or f"parameter {pname}"
+        props[pname] = {"type": py_type, "description": description}
         if param.default is inspect.Parameter.empty:
             required.append(pname)
     return {"type": "object", "properties": props, "required": required}
@@ -120,7 +186,10 @@ def execute(call: ToolCall, context=None) -> ToolResult:
     kwargs: dict[str, Any] = dict(call.args)
     if "ctx" in inspect.signature(spec.func).parameters or "context" in inspect.signature(spec.func).parameters:
         kwargs["ctx"] = context
-    raw = spec.func(**kwargs)
+    # spec.call() catches missing/extra-argument TypeErrors and execution
+    # exceptions, returning an error string instead of crashing the loop when
+    # the LLM emits a malformed or incomplete tool call (e.g. write_file({})).
+    raw = spec.call(kwargs)
     return ToolResult(call.call_id, raw)
 
 

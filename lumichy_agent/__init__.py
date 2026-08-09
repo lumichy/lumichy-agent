@@ -12,6 +12,7 @@ from .rag_tools import build_context, make_rag_tools
 from .skills import build_skills_prompt, catalog_prompt, discover_skills, load_skill_catalog, resolve_skills, select_skills
 from .tools import registry
 from .tools.builtins import *  # noqa: F401,F403  (register built-in tools)
+from .tools.sandbox import execute_python, bash  # noqa: F401  (register sandbox tools)
 from .types import AgentEvent, AgentEventHandler, AgentResult, ContentItem, Message, ToolCall, ToolResult
 
 __all__ = [
