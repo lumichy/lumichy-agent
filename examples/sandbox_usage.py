@@ -46,7 +46,8 @@ def main(backend: str = "local") -> None:
     # -- never passed into the Agent constructor.
     print(f"\n=== Running agent with code_execution={backend!r} ===")
     result = agent.run(
-        "pythonでソートアルゴリズムを作って保存してください。そして、サンプルデータも用意して、そのソートアルゴリズムの実行し結果を表示してください。"
+        "Write a sort algorithm in Python and save it. Then prepare sample data, "
+        "run the sort algorithm, and show the result."
     )
     print("\n=== Result ===")
     print(result.output)

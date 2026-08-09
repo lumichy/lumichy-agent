@@ -1,13 +1,12 @@
-"""2体のエージェントが A2A プロトコルで通信するサンプル。
+"""Sample: two agents communicating over the A2A protocol.
 
-エージェントA（サーバ）を A2A エージェントとして公開し、エージェントB
-（クライアント）が A2A クライアント（および remote ツール）を使って
-エージェントAにタスクを送信して結果を得る。
+Agent A (server) is exposed as an A2A agent, and agent B (client) uses the A2A
+client (and a remote tool) to send a task to agent A and get the result.
 
-in-process の ASGI トランスポートで動作確認するため、実HTTPサーバの起動は
-不要。実運用では `uvicorn` でエージェントAを起動する。
+An in-process ASGI transport is used to verify behavior, so no real HTTP server
+needs to be started. In production you launch agent A with `uvicorn`.
 
-実行方法:
+Run:
     python examples/a2a_two_agents.py
 """
 
@@ -27,13 +26,13 @@ async def main() -> None:
     provider = build_provider(os.environ.get("DEFAULT_PROVIDER", "openai"))
 
     # ------------------------------------------------------------------
-    # エージェントA: A2A サーバとして公開する側
+    # Agent A: the side exposed as an A2A server
     # ------------------------------------------------------------------
     agent_a = Agent(
         provider,
         context=ExecutionContext(),
         name="math-agent",
-        description="計算が得意なエージェント。数式や計算タスクを処理する。",
+        description="An agent that is good at calculation. Handles formulas and arithmetic tasks.",
         system_prompt=(
             "You are a math agent. You answer arithmetic questions and explain "
             "the calculation. Respond concisely."
@@ -42,13 +41,13 @@ async def main() -> None:
     app = build_a2a_app(agent_a, base_url="http://localhost:8000/")
 
     # ------------------------------------------------------------------
-    # エージェントB: A2A クライアントとしてエージェントAを呼ぶ側
+    # Agent B: the side that calls agent A as an A2A client
     # ------------------------------------------------------------------
     agent_b = Agent(
         provider,
         context=ExecutionContext(),
         name="planner-agent",
-        description="計画を立て、必要なら他エージェントに計算を依頼する。",
+        description="Makes plans and delegates calculations to other agents when needed.",
         system_prompt=(
             "You are a planning agent. When the user needs a calculation, delegate "
             "it to the remote math agent via the remote_math-agent tool, then "
@@ -58,41 +57,42 @@ async def main() -> None:
     )
 
     # ------------------------------------------------------------------
-    # エージェントB がエージェントA（math-agent）を「remote」ツールとして登録
+    # Agent B registers agent A (math-agent) as a "remote" tool
     # ------------------------------------------------------------------
-    # 【実運用】エージェントAは別プロセスで uvicorn で起動済みとし、
-    # エージェントBは URL だけを指定して呼び出す:
+    # [Production] Assume agent A is already running in a separate process via
+    # uvicorn, and agent B calls it by specifying only the URL:
     #
-    #     # uvicorn "examples.a2a_server:app" --port 8000  でサーバ起動
+    #     # start server with: uvicorn "examples.a2a_server:app" --port 8000
     #     from lumichy_agent.remote import RemoteAgent
     #     remote = RemoteAgent(name="math-agent", url="http://localhost:8000/")
     #     await create_remote_tool_async(remote)
     #
-    # この場合、RemoteAgent は実HTTPで Agent Card を取得し、その能力説明を
-    # ツール説明に反映する。app や transport は不要。
+    # In this case RemoteAgent fetches the Agent Card over real HTTP and reflects
+    # its capability description in the tool description. No app or transport is
+    # needed.
     #
-    # 【このデモ】実HTTPサーバを立てずに in-process で動作確認するため、
-    # 同じエージェントAの FastAPI アプリを、テスト専用の transport として
-    # 注入する。実際のリモート利用では transport は指定しない。
+    # [This demo] To verify behavior in-process without starting a real HTTP
+    # server, we inject the same agent A's FastAPI app as a test-only transport.
+    # In real remote usage the transport is not specified.
     import httpx
     from lumichy_agent import create_remote_tool_async
     from lumichy_agent.remote import RemoteAgent
 
     remote = RemoteAgent(
         name="math-agent",
-        url="http://localhost:8000/",              # 実運用で指定するURL
-        transport=httpx.ASGITransport(app=app),     # テスト用の in-process 代替
+        url="http://localhost:8000/",              # the URL used in production
+        transport=httpx.ASGITransport(app=app),     # in-process substitute for testing
     )
     await create_remote_tool_async(remote)
 
     # ------------------------------------------------------------------
-    # エージェントBにタスクを実行させ、エージェントAと通信させる
+    # Run a task on agent B and let it communicate with agent A
     # ------------------------------------------------------------------
-    print("\n=== エージェントB が エージェントA（math-agent）と通信 ===")
-    # async ツール（remote_math-agent）を既存のイベントループ内で await できる
-    # よう、エージェントBも非同期の arun を使う。
-    result = await agent_b.arun("1234 × 5678 を計算して、結果だけ教えてください。")
-    print("\n=== エージェントB の最終回答 ===")
+    print("\n=== Agent B communicates with agent A (math-agent) ===")
+    # Use arun so the async tool (remote_math-agent) can be awaited within the
+    # existing event loop.
+    result = await agent_b.arun("Calculate 1234 × 5678 and tell me just the result.")
+    print("\n=== Agent B final answer ===")
     print(result.output)
 
 

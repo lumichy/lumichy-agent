@@ -50,7 +50,7 @@ async def main() -> None:
         verbose=True,
     )
     r1 = await agent1.arun(
-        "Please remember: I prefer responses in Japanese and I'm working on a "
+        "Please remember: I prefer responses in English and I'm working on an "
         "MCP integration project."
     )
     print(f"\nAnswer: {r1.output}\n")
@@ -81,5 +81,3 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
-
-

@@ -53,7 +53,7 @@ async def main() -> None:
         verbose=True,
     )
 
-    r = await agent.arun("アストレア連邦の首都は?")
+    r = await agent.arun("What is the capital of the Atlas federation?")
     print(f"\nAnswer: {r.output}\n")
     print(f"(tool calls: {r.tool_calls})")
 

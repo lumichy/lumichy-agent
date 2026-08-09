@@ -42,7 +42,7 @@ def main(mode: str = "auto") -> None:
         provider,
         context=ExecutionContext(),
         name="researcher",
-        description="Web調査・最新情報のリサーチが得意。事実を箇条書きで返す。",
+        description="Good at web research and gathering the latest information. Returns facts as bullet points.",
         system_prompt="You are a researcher. Return concise bullet-point facts.",
         **agent_kwargs,
     )
@@ -50,7 +50,7 @@ def main(mode: str = "auto") -> None:
         provider,
         context=ExecutionContext(),
         name="coder",
-        description="Pythonコードの実装・バグ修正が得意。コードとその説明を返す。",
+        description="Good at implementing Python code and fixing bugs. Returns code with an explanation.",
         system_prompt=(
             "You are a Python programmer. Write correct, runnable code with a "
             "brief explanation."
@@ -64,7 +64,7 @@ def main(mode: str = "auto") -> None:
         provider,
         context=ExecutionContext(),
         name="orchestrator",
-        description="タスクを最適な子エージェントに委譲する統括。",
+        description="Coordinates tasks by delegating to the most suitable sub-agent.",
         sub_agents=[researcher, coder],
         orchestrator=True,
         execution_mode=mode,
@@ -80,8 +80,8 @@ def main(mode: str = "auto") -> None:
 
     print(f"\n=== Orchestrator (execution_mode={mode!r}) ===")
     result = parent.run(
-        "日本のAIスタートアップの最新動向を調査（１００文字に纏めてください）しつつ、"
-        "クイックソートを実装したコードも示してください。"
+        "Research the latest trends among AI startups in Japan (summarize in 100 "
+        "characters) and also show me code that implements quicksort."
     )
     print("\n=== Final Answer ===")
     print(result.output)

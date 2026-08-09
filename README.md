@@ -1,17 +1,59 @@
 # lumichy-agent
 
-A from-scratch autonomous agent built independently of other reference
-implementations, sharing the same capability surface (tool use, RAG, memory,
-planning, multi-agent workflows, self-evaluation) but with a distinct
-architecture:
+**Build agents that don't just answer — they think, act, observe, and reflect.**
+
+`lumichy-agent` is an autonomous-agent framework you can drop into a single
+Python project and shape into anything from a quick research assistant to a
+team of specialized sub-agents working in parallel. Instead of a single
+prompt-and-react loop, it runs an explicit **event-driven runtime** where the
+agent plans, calls tools, watches the outcome, and decides whether to pivot —
+so it can recover from mistakes instead of silently guessing.
+
+What makes it worth a look:
+
+- It is **provider-agnostic**: swap OpenAI, Anthropic, or any OpenAI-compatible
+  endpoint (local llama.cpp / vLLM models included) without touching your agent
+  code.
+- It is **observable**: every thought, tool call, and result is recorded into a
+  hierarchical trace you can replay and audit.
+- It **scales from one to many**: one agent for a focused task, or a parent
+  orchestrator that delegates to a whole org chart of child agents.
+- It **runs code safely**: generated Python and shell run in a local subprocess
+  or an isolated E2B sandbox, with files the agent creates always visible to it.
+
+Under the hood it is a small, readable codebase — built from scratch, no heavy
+framework to fight with. A pluggable provider layer ties it together:
 
 - **Event-driven runtime** — an explicit state machine
   (`THINK → ACT → OBSERVE → REFLECT → FINAL`) instead of a single ReAct loop.
-- **Pluggable LLM providers** — OpenAI and Anthropic behind one `LlmProvider` interface.
+- **Pluggable LLM providers** — a single `LlmProvider` interface backed by
+  OpenAI and Anthropic, plus any OpenAI-compatible endpoint via `base_url`
+  (e.g. local models served through llama.cpp / vLLM, or cloud providers that
+  expose an OpenAI-compatible API).
 - **Tool registry** — declarative `@tool` definitions with auto-generated JSON schemas and argument validation.
+- **Sessions** — resume, fork, and snapshot conversations; the session buffer
+  preserves turn-by-turn history so an agent can pick up exactly where it left
+  off, and sessions can be serialized for later replay.
 - **Layered memory** — short-term session buffer + long-term file-backed store with tag retrieval.
+- **Skills** — load reusable, domain-specific instruction packs (markdown
+  definitions in `skills/`) that augment the agent's system prompt with
+  specialized workflows and best practices when relevant.
 - **Self-improving planner** — task decomposition with reflection-driven replanning.
-- **Built-in RAG**, multi-agent workflows, and a provider-agnostic self-evaluation harness.
+- **Retrieval-augmented generation** — offline chunking + vector search
+  (bag-of-words by default, provider-backed embeddings when available) to ground
+  answers in local documents.
+- **Hierarchical multi-agent** — a parent agent routes work to independent child
+  agents via auto-generated `delegate_to_*` tools, with parallel/sequential
+  delegation and arbitrarily nested sub-agents.
+- **Provider-agnostic self-evaluation** — score an answer against a reference
+  with a dedicated eval harness, independent of the underlying LLM provider.
+- **Sandboxed code execution** — run Python / shell in a local subprocess or an
+  isolated [E2B](https://e2b.dev) sandbox; file tools transparently operate
+  through the active backend so generated files are visible to the agent.
+- **Tracing** — record every runtime transition, prompt, tool call and result
+  into a hierarchical `AgentTrace` for auditing and debugging.
+- **A2A protocol** — expose an agent as a remote A2A (Agent2Agent) agent and call
+  other A2A agents as tools, with Agent Card based capability discovery.
 
 ## Installation
 
@@ -19,24 +61,45 @@ architecture:
 git clone https://github.com/lumichy/lumichy-agent.git
 cd lumichy-agent
 pip install -e .
+
+# optional extras
+pip install -e ".[e2b]"   # sandboxed Python execution via E2B
+pip install -e ".[a2a]"   # serve / call agents over the A2A protocol
+pip install -e ".[rag]"    # local vector-store RAG
+pip install -e ".[mcp]"    # connect MCP servers
+pip install -e ".[dev]"    # pytest for running the test suite
+
 cp .env.example .env   # fill in your API keys
 ```
 
-## Usage
+### Configuring `.env`
+
+Copy the template and fill in the keys you need. Most are **optional** — the
+agent runs with zero config if you only use the local `calculator` / file tools,
+and you add keys only for the capabilities you actually turn on:
+
+| Variable | When you need it |
+| --- | --- |
+| `DEFAULT_PROVIDER` | Selects the LLM backend: `"openai"` or `"anthropic"` (default `openai`). |
+| `DEFAULT_MODEL` | The model name to use (e.g. `gpt-4o-mini`, `claude-3-5-sonnet-20240620`). Falls back to a provider default when omitted. |
+| `DEFAULT_BASE_URL` | Base URL for an **OpenAI-compatible** endpoint — local models (llama.cpp / vLLM) or another compatible cloud. Leave empty to use the official API. |
+| `OPENAI_API_KEY` | Required when `DEFAULT_PROVIDER=openai` (or a compatible endpoint). |
+| `ANTHROPIC_API_KEY` | Required when `DEFAULT_PROVIDER=anthropic`. |
+| `TAVILY_API_KEY` | Only for the `web_search` tool. The tool reports a clear error if unset, so the agent runs fine without it. |
+| `E2B_API_KEY` | Only when you enable `Agent(code_execution="e2b")`. The key is read from the environment (never passed as an argument); the local `"local"` backend needs no key. |
+| `JINA_API_KEY` | Only for **semantic** RAG / long-term memory via `JinaEmbedder`. The offline bag-of-words RAG path needs no key, so this is optional. |
+
+A minimal `.env` for an OpenAI-based agent needs just two lines:
 
 ```bash
-# One-shot question
-lumichy-agent chat "Summarize README.md and list any TODO items"
-
-# With planning + reflection loop
-lumichy-agent chat "Research the top 3 vector databases and compare them" --plan
-
-# Self-evaluate an answer against a reference
-lumichy-agent eval "What is 2+2?" "4" "The sum is 4"
-
-# Use the async runtime (native async LLM client, non-blocking tool execution)
-lumichy-agent chat "Research the top 3 vector databases" --plan --async
+DEFAULT_PROVIDER=openai
+OPENAI_API_KEY=sk-...
 ```
+
+The framework auto-loads `.env` from the working directory; no manual env wiring
+is required after that.
+
+## Usage
 
 ### As a library
 
@@ -47,6 +110,15 @@ provider = build_provider("openai")  # reads DEFAULT_PROVIDER / DEFAULT_MODEL fr
 agent = Agent(provider, context=ExecutionContext(), use_planning=True)
 result = agent.run("Plan a 3-day Tokyo itinerary")
 print(result.output)
+```
+
+`build_provider` accepts `"openai"` or `"anthropic"`. Any OpenAI-compatible
+endpoint works with the OpenAI provider by passing `base_url` (or the
+`DEFAULT_BASE_URL` env var), so local models (llama.cpp / vLLM) and other
+OpenAI-compatible clouds are supported out of the box:
+
+```python
+provider = build_provider("openai", model="local-model", base_url="http://localhost:8000/v1")
 ```
 
 ### Async usage
@@ -76,6 +148,150 @@ Every `LlmProvider` exposes both `complete()` (sync) and `acomplete()` (async);
 the base class provides a threaded fallback so even custom providers are
 awaitable out of the box.
 
+## Sandboxed code execution
+
+Enable code execution to give the agent `execute_python` and `bash` tools. They
+run either locally (default) or inside an isolated E2B sandbox. The file tools
+(`write_file`, `read_file`, `list_directory`, `search_files`) transparently use
+the active backend, so files the agent generates are always visible to it —
+even when running in the remote sandbox.
+
+```python
+from lumichy_agent import Agent, build_provider, ExecutionContext
+
+provider = build_provider("openai")
+
+# Local execution (default). No extra dependency.
+agent = Agent(provider, code_execution="local")
+
+# Isolated cloud sandbox. Requires `pip install ".[e2b]"` and an
+# E2B_API_KEY in the environment. The key is read by the backend itself —
+# you never pass it into the Agent.
+agent = Agent(provider, code_execution="e2b")
+
+result = agent.run("Write a script that prints the first 10 Fibonacci numbers, then run it.")
+print(result.output)
+```
+
+## Hierarchical multi-agent orchestration
+
+A parent agent is given a list of independent child agents (`sub_agents`). Each
+child is a full `Agent` with its own context, memory, and tools. The parent
+delegates work via auto-generated `delegate_to_<name>` tools; its LLM picks the
+right specialist from each child's `description`. Multiple delegate calls in a
+single turn run in parallel (async path / `execution_mode="parallel"`).
+
+```python
+from lumichy_agent import Agent, build_provider, ExecutionContext
+
+provider = build_provider("openai")
+
+researcher = Agent(
+    provider,
+    name="researcher",
+    description="Web research and fact-finding; returns concise bullet points.",
+    context=ExecutionContext(),
+)
+coder = Agent(
+    provider,
+    name="coder",
+    description="Python implementation and bug fixes; returns code with explanation.",
+    context=ExecutionContext(),
+    code_execution="local",
+)
+
+orchestrator = Agent(
+    provider,
+    name="orchestrator",
+    description="Routes tasks to the best sub-agent.",
+    sub_agents=[researcher, coder],
+    orchestrator=True,
+    execution_mode="parallel",  # parallel | sequential | auto
+    context=ExecutionContext(),
+)
+
+result = orchestrator.run(
+    "Research the latest AI startups in Japan and also implement quicksort."
+)
+print(result.output)
+```
+
+Children are themselves `Agent` instances, so nesting (children with their own
+`sub_agents`) works out of the box; `max_delegation_depth` bounds recursion.
+
+## Tracing
+
+Pass `trace=True` to record the full run into an `AgentTrace` keyed by a
+`trace_id`, capturing every state transition, the system/user prompts, and each
+tool call with its arguments and result. Delegated sub-agent runs are linked to
+the parent via `parent_trace_id`, producing an auditable hierarchy.
+
+```python
+from lumichy_agent import Agent, build_provider, ExecutionContext
+
+provider = build_provider("openai")
+agent = Agent(provider, context=ExecutionContext(), trace=True)
+result = agent.run("What files are in the current directory?")
+
+trace = result.trace  # AgentTrace
+print(trace.to_json(indent=2))           # full structured record
+trace.save("last_run.json")             # or persist to disk
+```
+
+## A2A (Agent2Agent) protocol
+
+`lumichy-agent` implements the A2A protocol so agents can talk to each other
+over JSON-RPC. A local agent can be exposed as an A2A server, and a remote A2A
+agent can be called as an ordinary tool.
+
+### Serving an agent
+
+```python
+from lumichy_agent.a2a import build_a2a_app
+from lumichy_agent import Agent, build_provider, ExecutionContext
+
+agent = Agent(build_provider("openai"), context=ExecutionContext())
+app = build_a2a_app(agent, host="0.0.0.0", port=8000, agent_card_name="my-agent")
+# app is a FastAPI app — run it with `uvicorn` or your ASGI server of choice.
+```
+
+### Calling a remote agent as a tool
+
+```python
+from lumichy_agent import Agent, build_provider, ExecutionContext
+from lumichy_agent.remote import RemoteAgent, create_remote_tool, create_remote_tool_async
+
+provider = build_provider("openai")
+
+# Point at the remote A2A agent's base URL. Its Agent Card is fetched to
+# populate the tool's name/description automatically.
+remote = RemoteAgent(url="http://localhost:8000")
+tool = create_remote_tool_async(remote)   # async registration
+agent = Agent(
+    provider,
+    context=ExecutionContext(),
+    sub_agents=[remote.as_agent()],  # or add the tool directly via the registry
+)
+```
+
+For a concrete end-to-end example with two communicating agents, see
+`examples/a2a_two_agents.py`.
+
+## Hooks
+
+Lifecycle hooks (PreToolUse / PostToolUse / Stop / UserPromptSubmit / …) run
+external commands on events, following the Claude Code settings format. A blocked
+PreToolUse hook prevents a tool from executing (the agent is told the call was
+denied and must not claim success).
+
+```python
+agent = Agent(
+    provider,
+    context=ExecutionContext(),
+    settings_path=".codebuddy/settings.json",  # or hooks_config={...}
+)
+```
+
 ## Project layout
 
 ```
@@ -84,12 +300,15 @@ lumichy-agent/
 │   ├── agent.py            # runtime state machine
 │   ├── llm.py              # provider abstraction (OpenAI / Anthropic)
 │   ├── planning.py         # planner + reflection
-│   ├── context.py          # execution context + approval flow
+│   ├── context.py          # execution context + approval flow + tracing
+│   ├── trace.py            # hierarchical run tracing
+│   ├── orchestration.py    # hierarchical multi-agent delegation
 │   ├── skills.py           # skill discovery
 │   ├── transfer.py         # agent-to-agent delegation
-│   ├── remote.py           # remote (A2A) agent client
-│   ├── rag.py              # offline vector store
-│   ├── tools/              # registry + built-in tools
+│   ├── remote.py           # remote (A2A) agent client + tool wrapper
+│   ├── a2a/                # A2A protocol: models, client, server
+│   ├── rag.py              # chunking + vector search (offline / provider-backed)
+│   ├── tools/              # registry + built-in + sandbox tools
 │   ├── memory/             # session / long-term / optimizer
 │   ├── workflows/          # sequential / parallel / loop / vote
 │   ├── eval/               # self-evaluation harness
@@ -100,6 +319,19 @@ lumichy-agent/
 ├── pyproject.toml
 └── README.md
 ```
+
+## Examples
+
+The `examples/` directory contains runnable demos:
+
+- `basic_usage.py`, `async_usage.py`, `event_handler_usage.py` — core runtime.
+- `sandbox_usage.py` — local/E2B code execution.
+- `orchestrator_usage.py` — hierarchical multi-agent delegation.
+- `trace_usage.py` — capturing and inspecting run traces.
+- `a2a_usage.py`, `a2a_two_agents.py` — serving and calling agents over A2A.
+- `mcp_usage.py` — connecting MCP servers.
+- `rag_usage.py`, `skill_usage.py`, `long_term_memory_usage.py` — memory & RAG.
+- `approval_hook_usage.py` — approval callbacks and hooks.
 
 ## License
 
