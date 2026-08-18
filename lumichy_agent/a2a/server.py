@@ -20,10 +20,7 @@ import json
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Optional
-
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from typing import TYPE_CHECKING, Any, AsyncIterator, Optional
 
 from .models import (
     Artifact,
@@ -36,6 +33,36 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI, Request
+    from fastapi.responses import JSONResponse, StreamingResponse
+
+
+def _require_fastapi() -> None:
+    """FastAPI が利用可能かを確認し、必要なシンボルをモジュールグローバルに注入する。
+
+    遅延インポートすることで、fastapi（a2a の optional dependency）なしでも
+    パッケージ本体のインポートを可能にする。注入した名前をモジュールの
+    ``globals()`` に登録するのは、``from __future__ import annotations`` により
+    FastAPI がルート関数の文字列アノテーション（例: ``Request``）をモジュール
+    グローバル経由で解決するため。ローカルスコープの import だけだと解決できず、
+    パラメータが body/query として誤認識されて 422 になる。
+    """
+    try:
+        from fastapi import FastAPI, Request
+        from fastapi.responses import JSONResponse, StreamingResponse
+
+        g = globals()
+        g["FastAPI"] = FastAPI
+        g["Request"] = Request
+        g["JSONResponse"] = JSONResponse
+        g["StreamingResponse"] = StreamingResponse
+    except ImportError as e:  # pragma: no cover
+        raise ImportError(
+            "A2A server requires the 'fastapi' package. "
+            "Install it with: pip install 'lumichy-agent[a2a]'"
+        ) from e
 
 
 class TaskStore:
@@ -287,7 +314,11 @@ class A2AServer:
     # ------------------------------------------------------------------
     # FastAPI アプリ
     # ------------------------------------------------------------------
-    def _build_app(self) -> FastAPI:
+    def _build_app(self) -> Any:
+        # `_require_fastapi()` が FastAPI / Request / JSONResponse /
+        # StreamingResponse をモジュールグローバルに注入済み。
+        _require_fastapi()
+
         app = FastAPI(title=f"A2A: {getattr(self.agent, 'name', 'agent')}")
 
         @app.get("/.well-known/agent.json")
@@ -295,8 +326,8 @@ class A2AServer:
             return self._agent_card()
 
         @app.post("/")
-        async def rpc_endpoint(request: Request) -> JSONResponse:
-            body = await request.json()
+        async def rpc_endpoint(http_request: Request) -> JSONResponse:
+            body = await http_request.json()
             method = body.get("method", "")
             params = body.get("params", {})
             try:
@@ -313,8 +344,8 @@ class A2AServer:
                 return JSONResponse({"jsonrpc": "2.0", "id": body.get("id"), "error": {"code": -32603, "message": str(e)}}, status_code=500)
 
         @app.post("/message/send")
-        async def message_send(request: Request) -> StreamingResponse:
-            body = await request.json()
+        async def message_send(http_request: Request) -> StreamingResponse:
+            body = await http_request.json()
             params = body.get("params", {})
             return StreamingResponse(self._handle_send_stream(params), media_type="text/event-stream")
 
@@ -333,7 +364,7 @@ class A2AUnsupported(Exception):
     """未対応メソッドエラー（-32601）。"""
 
 
-def build_a2a_app(agent: Any, *, base_url: str, version: str = "1.0", streaming: bool = True) -> FastAPI:
+def build_a2a_app(agent: Any, *, base_url: str, version: str = "1.0", streaming: bool = True) -> Any:
     """:class:`~lumichy_agent.Agent` を A2A サーバとして公開する FastAPI アプリを作る。
 
     Args:

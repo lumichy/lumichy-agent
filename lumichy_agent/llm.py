@@ -61,8 +61,21 @@ class LlmProvider(ABC):
         return await asyncio.to_thread(self.complete, request)
 
     def _openai_messages(self, messages: list[Message]) -> list[dict[str, Any]]:
-        out = []
-        for m in messages:
+        # OpenAI-compatible providers (and DeepSeek/GLM-compatible gateway
+        # templates) require the conversation to open with exactly one system
+        # message. ContextOptimizer / planning / session replay can inject
+        # additional system messages mid-conversation, so merge them all into a
+        # single leading system message before serializing.
+        system_texts = [m.text() for m in messages if m.role == "system"]
+        convo_msgs = [m for m in messages if m.role != "system"]
+
+        out: list[dict[str, Any]] = []
+        if system_texts:
+            out.append({
+                "role": "system",
+                "content": [{"type": "text", "text": "\n\n".join(t for t in system_texts if t)}],
+            })
+        for m in convo_msgs:
             item: dict[str, Any] = {"role": m.role}
             if m.role == "tool":
                 item["role"] = "tool"
