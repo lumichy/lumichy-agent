@@ -254,7 +254,12 @@ class Agent:
         optimized = ContextOptimizer.optimize(base, budget_tokens=10000)
         # Always read the live registry so tools registered after __init__
         # (e.g. MCP tools connected at run start) are included.
-        return LlmRequest(messages=optimized, tools=schemas(), temperature=0.3)
+        return LlmRequest(
+            messages=optimized,
+            tools=schemas(),
+            temperature=0.3,
+            session_id=self.session_id,
+        )
 
     def run(self, user_input: str) -> AgentResult:
         # Resume a previous session by replaying its persisted transcript.

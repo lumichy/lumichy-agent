@@ -38,6 +38,80 @@ async def test_agent_aruns_without_tools():
     assert result.tool_calls == 0
 
 
+class RecordingProvider(FakeProvider):
+    """Remembers the requests it receives."""
+
+    def __init__(self):
+        super().__init__()
+        self.requests: list[LlmRequest] = []
+
+    def complete(self, request: LlmRequest) -> LlmResponse:
+        self.requests.append(request)
+        return super().complete(request)
+
+    async def acomplete(self, request: LlmRequest) -> LlmResponse:
+        self.requests.append(request)
+        return await super().acomplete(request)
+
+
+async def test_agent_forwards_session_id_to_provider(tmp_path):
+    provider = RecordingProvider()
+    agent = Agent(provider, context=ExecutionContext(), session_id="conv-1",
+                  session_store_dir=str(tmp_path))
+    agent.run("hi")
+    await agent.arun("again")
+    assert [r.session_id for r in provider.requests] == ["conv-1", "conv-1"]
+
+
+class _FakeCompletions:
+    def __init__(self):
+        self.kwargs: dict = {}
+
+    def _response(self):
+        from types import SimpleNamespace
+
+        msg = SimpleNamespace(content="ok", tool_calls=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=None)
+
+    def create(self, **kwargs):
+        self.kwargs = kwargs
+        return self._response()
+
+
+class _FakeAsyncCompletions(_FakeCompletions):
+    async def create(self, **kwargs):  # type: ignore[override]
+        self.kwargs = kwargs
+        return self._response()
+
+
+def _openai_provider_with_fakes():
+    from types import SimpleNamespace
+
+    from lumichy_agent.llm import OpenAiProvider
+
+    provider = OpenAiProvider("m", api_key="test-key", base_url="http://127.0.0.1:1/v1")
+    sync, async_ = _FakeCompletions(), _FakeAsyncCompletions()
+    provider._client = SimpleNamespace(chat=SimpleNamespace(completions=sync))
+    provider._aclient = SimpleNamespace(chat=SimpleNamespace(completions=async_))
+    return provider, sync, async_
+
+
+async def test_openai_provider_sends_session_header():
+    provider, sync, async_ = _openai_provider_with_fakes()
+    msgs = [Message(role="user", content=[ContentItem.text_item("hi")])]
+    provider.complete(LlmRequest(messages=msgs, session_id="conv-1"))
+    await provider.acomplete(LlmRequest(messages=msgs, session_id="conv-1"))
+    assert sync.kwargs["extra_headers"] == {"X-Session-Id": "conv-1"}
+    assert async_.kwargs["extra_headers"] == {"X-Session-Id": "conv-1"}
+
+
+def test_openai_provider_omits_header_without_session():
+    provider, sync, _ = _openai_provider_with_fakes()
+    msgs = [Message(role="user", content=[ContentItem.text_item("hi")])]
+    provider.complete(LlmRequest(messages=msgs))
+    assert "extra_headers" not in sync.kwargs
+
+
 def test_state_enum():
     assert State.THINK.value == "think"
     assert State.FINAL.value == "final"

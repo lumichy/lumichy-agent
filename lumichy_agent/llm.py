@@ -25,6 +25,9 @@ class LlmRequest:
     max_tokens: int = 2048
     model: Optional[str] = None
     stream: bool = False
+    # Conversation id forwarded as the X-Session-Id header so an LLM router in
+    # front of the provider can keep one conversation on the same model.
+    session_id: Optional[str] = None
 
 
 @dataclass
@@ -145,6 +148,8 @@ class OpenAiProvider(LlmProvider):
         if request.tools:
             kwargs["tools"] = [{"type": "function", "function": t} for t in request.tools]
             kwargs["tool_choice"] = "auto"
+        if request.session_id:
+            kwargs["extra_headers"] = {"X-Session-Id": request.session_id}
         resp = self._client.chat.completions.create(**kwargs)
         return self._parse_oai(resp)
 
@@ -159,6 +164,8 @@ class OpenAiProvider(LlmProvider):
         if request.tools:
             kwargs["tools"] = [{"type": "function", "function": t} for t in request.tools]
             kwargs["tool_choice"] = "auto"
+        if request.session_id:
+            kwargs["extra_headers"] = {"X-Session-Id": request.session_id}
         resp = await self._aclient.chat.completions.create(**kwargs)
         return self._parse_oai(resp)
 
