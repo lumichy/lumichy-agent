@@ -25,6 +25,7 @@ class ExecutionContext:
     messages: list[Message] = field(default_factory=list)
     cwd: str = field(default_factory=os.getcwd)
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Max model turns (LLM calls with tools) per run; then the agent is asked to wrap up.
     max_iterations: int = 25
     event_handlers: list[AgentEventHandler] = field(default_factory=list)
     approved_prefixes: set[str] = field(default_factory=set)

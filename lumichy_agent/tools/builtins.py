@@ -90,10 +90,26 @@ def read_file(path: str, ctx=None) -> str:
     base = ctx.cwd if ctx else os.getcwd()
     full = os.path.join(base, path)
     try:
-        with open(full, "r", encoding="utf-8") as f:
-            return f.read()
+        with open(full, "rb") as f:
+            data = f.read()
     except Exception as e:  # noqa: BLE001
         return f"Error reading {path}: {e}"
+    return _decode_text(data, path)
+
+
+def _decode_text(data: bytes, path: str) -> str:
+    """Decode file bytes: UTF-8, or UTF-16/UTF-8 with a BOM (e.g. files written by
+    Windows PowerShell 5.1 redirection, which are UTF-16 LE)."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16"
+    elif data.startswith(b"\xef\xbb\xbf"):
+        encoding = "utf-8-sig"
+    else:
+        encoding = "utf-8"
+    try:
+        return data.decode(encoding)
+    except UnicodeDecodeError as e:
+        return f"Error reading {path}: not a UTF-8/UTF-16 text file ({e})"
 
 
 @tool(name="write_file", description="Write text to a file (overwrites). Returns the path written.", dangerous=True)

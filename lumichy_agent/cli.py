@@ -29,12 +29,18 @@ def _provider():
     return build_provider(provider_name, model)
 
 
-def _print_events(ctx: ExecutionContext) -> None:
-    for ev in ctx.events():
-        if ev.kind == "tool_result":
-            print(f"  [tool] {ev.data.get('name')}: {str(ev.data.get('output'))[:120]}")
-        elif ev.kind == "plan":
-            print(f"  [plan]\n{ev.data.get('plan')}")
+def _print_event(ev) -> None:
+    """Print tool results and plans as they happen (registered as an event handler).
+
+    Printing them only after the run left the terminal silent for minutes
+    apart from approval prompts.
+    """
+    if ev.kind == "tool_result":
+        name = ev.data.get("tool") or ev.data.get("name")
+        output = " ".join(str(ev.data.get("output")).split())
+        print(f"  [tool] {name}: {output[:120]}", flush=True)
+    elif ev.kind == "plan":
+        print(f"  [plan]\n{ev.data.get('plan')}", flush=True)
 
 
 def _build_rag_store(args: argparse.Namespace):
@@ -72,6 +78,7 @@ def cmd_chat(args: argparse.Namespace) -> None:
         mcp_config=args.mcp_config,
         session_id=args.session,
     )
+    agent.ctx.event_handlers.append(_print_event)
     if agent.session_id:
         print(f"[session: {agent.session_id}]")
     print(f"\nlumichy-agent> {args.message}\n")
@@ -79,7 +86,6 @@ def cmd_chat(args: argparse.Namespace) -> None:
         result = asyncio.run(agent.arun(args.message))
     else:
         result = agent.run(args.message)
-    _print_events(agent.ctx)
     print(f"\nAnswer: {result.output}\n")
     print(f"(tool calls: {result.tool_calls}, tokens: {result.tokens_used})")
 

@@ -15,7 +15,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from ..types import Message
+from ..types import ContentItem, ContentType, Message
 
 
 def _approx_tokens(text: str) -> int:
@@ -23,6 +23,54 @@ def _approx_tokens(text: str) -> int:
     cjk = len(re.findall(r"[\u3000-\u9fff]", text))
     other = len(text) - cjk
     return cjk * 1 + other // 4 + 1
+
+
+# A single tool result longer than this (approx. tokens) is shortened in the
+# request (head + tail kept). One huge listing or file dump would otherwise
+# use up the whole history budget and push every earlier step out, and the
+# model -- having forgotten what it already looked at -- repeats it.
+MAX_TOOL_RESULT_TOKENS = 3000
+
+
+def _clip_text(text: str, max_tokens: int) -> str:
+    """Shorten ``text`` to about ``max_tokens``, keeping the head and the tail."""
+    tokens = _approx_tokens(text)
+    if tokens <= max_tokens:
+        return text
+    max_chars = max(1, int(len(text) * max_tokens / tokens))
+    head, tail = max_chars * 2 // 3, max_chars // 3
+    omitted = len(text) - head - tail
+    return f"{text[:head]}\n... [{omitted} characters omitted] ...\n{text[len(text) - tail:]}"
+
+
+def _clip_tool_results(m: Message, max_tokens: int) -> Message:
+    """Return ``m`` with oversized tool outputs shortened (a copy; ``m`` is not modified)."""
+    if m.role != "tool":
+        return m
+    clipped: list[ContentItem] = []
+    changed = False
+    for c in m.content:
+        if c.type == ContentType.TOOL_RESULT:
+            output = str((c.data or {}).get("output", ""))
+            short = _clip_text(output, max_tokens)
+            if short is not output:
+                c = ContentItem(type=c.type, text=c.text, data={**c.data, "output": short})
+                changed = True
+        clipped.append(c)
+    return Message(role=m.role, content=clipped, name=m.name) if changed else m
+
+
+def _message_tokens(m: Message) -> int:
+    """Approximate token cost of a message, including tool calls and results."""
+    parts = [m.text()]
+    for c in m.content:
+        if c.type == ContentType.TOOL_RESULT:
+            parts.append(str((c.data or {}).get("output", "")))
+        elif c.type == ContentType.TOOL_CALL:
+            data = c.data or {}
+            parts.append(str(data.get("name", "")))
+            parts.append(json.dumps(data.get("args", {}), ensure_ascii=False, default=str))
+    return _approx_tokens("\n".join(p for p in parts if p))
 
 
 @dataclass
@@ -228,21 +276,73 @@ class ContextOptimizer:
     """Decides which messages to keep for the next LLM call given a budget."""
 
     @staticmethod
-    def optimize(messages: list[Message], budget_tokens: int = 10000) -> list[Message]:
+    def optimize(
+        messages: list[Message],
+        budget_tokens: int = 10000,
+        max_tool_result_tokens: int = MAX_TOOL_RESULT_TOKENS,
+    ) -> list[Message]:
+        """Keep the most recent messages that fit in ``budget_tokens``.
+
+        Two invariants the OpenAI / Anthropic APIs enforce are preserved:
+
+        - an assistant message carrying tool calls and the tool messages that
+          answer it are kept or dropped together (a ``tool`` message without
+          its preceding ``tool_calls`` -- or vice versa -- is rejected with 400);
+        - the kept history never starts with a ``tool`` message.
+
+        The latest user message (the current task) is always kept, even when
+        the tool loop that follows it exceeds the budget.
+
+        Tool outputs longer than ``max_tool_result_tokens`` are shortened (head
+        and tail kept) in the returned copy, so one huge listing cannot push
+        every earlier step out of the window. The input list is not modified.
+
+        Tool calls and tool results count toward the budget too; previously
+        only plain text did, so arbitrarily large tool outputs were never
+        trimmed.
+        """
+        # System messages are always kept, in their original order. Collect
+        # them up front: the trimming below stops early, and the system
+        # prompt usually sits at the very start, so it would otherwise be
+        # dropped exactly when the history gets long.
+        system_msgs = [m for m in messages if m.role == "system"]
+
+        # Split the rest into units that must be kept or dropped as a whole:
+        # an assistant message together with the tool messages that follow
+        # it, or any other single message. Tool messages with no preceding
+        # assistant are orphans (already-broken history) and are never kept.
+        units: list[list[Message]] = []
+        for m in messages:
+            if m.role == "system":
+                continue
+            m = _clip_tool_results(m, max_tool_result_tokens)
+            if m.role == "tool" and units and units[-1][0].role == "assistant":
+                units[-1].append(m)
+            else:
+                units.append([m])
+
+        # Take whole units from the newest backwards while they fit. The
+        # newest unit is always taken, even when it alone exceeds the budget.
         kept: list[Message] = []
         total = 0
-        # Keep most recent first, then prepend essentials (system) at the end.
-        system_msgs: list[Message] = []
-        for m in reversed(messages):
-            if m.role == "system":
-                system_msgs.append(m)
-                continue
-            cost = _approx_tokens(m.text())
-            if total + cost > budget_tokens and kept:
+        for unit in reversed(units):
+            cost = sum(_message_tokens(m) for m in unit)
+            if kept and total + cost > budget_tokens:
                 break
-            kept.append(m)
+            kept[:0] = unit
             total += cost
-        kept.reverse()
+        # Never start with orphaned tool results.
+        while kept and kept[0].role == "tool":
+            kept.pop(0)
+        # Always keep the latest user message: it is the task the agent is
+        # working on. During a long tool loop the results pile up after it and
+        # would otherwise push it out, leaving the model without its goal
+        # (it then keeps calling tools until max_iterations). Re-inserting it
+        # in front is still a valid sequence: everything kept after it starts
+        # with an assistant message whose tool results are kept with it.
+        latest_user = next((m for m in reversed(messages) if m.role == "user"), None)
+        if latest_user is not None and not any(m is latest_user for m in kept):
+            kept.insert(0, latest_user)
         return system_msgs + kept
 
 

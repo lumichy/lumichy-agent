@@ -11,8 +11,11 @@ injection, and event streaming so callers can observe every transition.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
+import os
+import re
 import uuid
 from enum import Enum
 from typing import Any, Optional
@@ -27,6 +30,25 @@ from .rag_tools import build_context, make_rag_tools
 from .skills import load_skill_catalog, resolve_skills
 from .tools.registry import all_tools, execute, execute_async, register, schemas
 from .types import AgentEventHandler, AgentEvent, AgentResult, ContentItem, ContentType, Message
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are Atlas, a helpful autonomous agent. Use tools when needed. "
+    "If the request lacks information you need (for example the exact error message "
+    "or the command that failed) and you cannot get it with the tools you are allowed "
+    "to use, stop and ask the user for it instead of exploring unrelated files. "
+    "If a tool call is denied, do not retry it or a similar command."
+)
+
+# Raw tool-call markup some models (DeepSeek's DSML, Qwen/Hermes <tool_call>,
+# DeepSeek's older special tokens) write as plain text when no tools are
+# offered. It is never a usable answer.
+_RAW_TOOL_MARKUP = re.compile(r"<[｜|]{1,2}DSML[｜|]{1,2}|<tool_call>|<｜tool▁calls?▁begin｜>")
+
+
+def _has_raw_tool_markup(text: str) -> bool:
+    return bool(text) and bool(_RAW_TOOL_MARKUP.search(text))
 
 
 class State(str, Enum):
@@ -43,7 +65,7 @@ class Agent:
         provider: LlmProvider,
         *,
         context: Optional[ExecutionContext] = None,
-        system_prompt: str = "You are Atlas, a helpful autonomous agent. Use tools when needed.",
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         use_planning: bool = False,
         skills_prompt: str = "",
         skills_dir: Optional[str] = None,
@@ -68,8 +90,19 @@ class Agent:
         orchestrator: bool = False,
         execution_mode: str = "auto",
         max_delegation_depth: int = 5,
+        max_tokens: Optional[int] = None,
+        context_budget_tokens: Optional[int] = None,
     ):
         self.provider = provider
+        # How much history (approx. tokens) is sent per LLM call; older steps
+        # beyond it are dropped. argument > DEFAULT_CONTEXT_TOKENS env > 32000.
+        self.context_budget_tokens = context_budget_tokens or int(
+            os.environ.get("DEFAULT_CONTEXT_TOKENS") or 32000
+        )
+        # Output-token budget per LLM call. Reasoning models (e.g. DeepSeek
+        # behind an LLM router) spend part of it on hidden reasoning, so make
+        # it configurable: argument > DEFAULT_MAX_TOKENS env > 2048.
+        self.max_tokens = max_tokens or int(os.environ.get("DEFAULT_MAX_TOKENS") or 2048)
         self.ctx = context or ExecutionContext()
         self.system_prompt = system_prompt
         self.use_planning = use_planning
@@ -249,21 +282,94 @@ class Agent:
             self.ctx.emit("system", prompt=prompt)
         return Message(role="system", content=[ContentItem.text_item(prompt)])
 
+    _WRAP_UP_PROMPT = (
+        "You have reached the step limit for this task and cannot call tools any more. "
+        "Using only the information gathered so far, give the user your best answer now, "
+        "and state clearly what is still unknown or unfinished."
+    )
+
+    _WRAP_UP_RETRY = (
+        " Do not write any tool-call syntax or markup: reply in plain prose only."
+    )
+
+    def _wrap_up_request(self, retry: bool = False) -> LlmRequest:
+        """Final, tool-free request used when the step limit is reached.
+
+        The instruction is a *user* message. As a trailing system message
+        (with tools removed) DeepSeek kept "calling tools" by writing its raw
+        tool-call markup (``<｜DSML｜ calls>``) as the answer, every time, after a
+        long tool history. A user turn is answered properly. An LLM router may
+        see it as a new task and re-route it; that is harmless here because
+        the whole history is sent along.
+        The note is not added to the agent's history or session.
+        """
+        req = self._build_request()
+        text = self._WRAP_UP_PROMPT + (self._WRAP_UP_RETRY if retry else "")
+        note = Message(role="user", content=[ContentItem.text_item(text)])
+        return dataclasses.replace(req, messages=[*req.messages, note], tools=[])
+
+    def _record_wrap_up(self, resp) -> str:
+        logger.warning("agent hit max_iterations=%d; asked the model to wrap up", self.ctx.max_iterations)
+        if _has_raw_tool_markup(resp.text()):
+            text = (
+                f"(Stopped after {self.ctx.max_iterations} model turns without a final answer; "
+                "the model kept trying to call tools. Please give more details, e.g. the exact "
+                "error message, or allow the needed tools, and ask again.)"
+            )
+            resp = dataclasses.replace(resp, content=[ContentItem.text_item(text)])
+        msg = Message(role="assistant", content=list(resp.content))
+        self.ctx.add_message(msg)
+        if self.session:
+            self.session.add(msg)
+        return resp.text()
+
     def _build_request(self) -> LlmRequest:
         base = [self._system()] + self.ctx.messages
-        optimized = ContextOptimizer.optimize(base, budget_tokens=10000)
+        optimized = ContextOptimizer.optimize(base, budget_tokens=self.context_budget_tokens)
         # Always read the live registry so tools registered after __init__
         # (e.g. MCP tools connected at run start) are included.
         return LlmRequest(
             messages=optimized,
             tools=schemas(),
             temperature=0.3,
+            max_tokens=self.max_tokens,
             session_id=self.session_id,
         )
 
+    # A reply cut off by max_tokens before any visible output (typical for
+    # reasoning models that spend the budget thinking) is retried once with
+    # this many times the budget, instead of ending the run with no answer.
+    _TRUNCATED_RETRY_FACTOR = 4
+
+    @staticmethod
+    def _truncated_empty(resp) -> bool:
+        return resp.finish_reason == "length" and not resp.text() and not resp.tool_calls
+
+    def _retry_request(self, req: LlmRequest) -> LlmRequest:
+        bigger = req.max_tokens * self._TRUNCATED_RETRY_FACTOR
+        logger.warning(
+            "LLM reply hit max_tokens=%d with no output; retrying once with max_tokens=%d",
+            req.max_tokens, bigger,
+        )
+        return dataclasses.replace(req, max_tokens=bigger)
+
+    def _complete(self, req: LlmRequest):
+        resp = self.provider.complete(req)
+        if self._truncated_empty(resp):
+            resp = self.provider.complete(self._retry_request(req))
+        return resp
+
+    async def _acomplete(self, req: LlmRequest):
+        resp = await self.provider.acomplete(req)
+        if self._truncated_empty(resp):
+            resp = await self.provider.acomplete(self._retry_request(req))
+        return resp
+
     def run(self, user_input: str) -> AgentResult:
-        # Resume a previous session by replaying its persisted transcript.
-        if self.session is not None:
+        # Resume a previous session by replaying its persisted transcript --
+        # only on the first run of this Agent. Later runs already hold the
+        # transcript in self.ctx; replaying again would duplicate the history.
+        if self.session is not None and not self.ctx.messages:
             for m in self.session.messages():
                 self.ctx.add_message(m)
         self.ctx.add_message(Message(role="user", content=[ContentItem.text_item(user_input)]))
@@ -283,10 +389,18 @@ class Agent:
         tokens = 0
         last_result = ""
 
-        for _ in range(self.ctx.max_iterations):
+        llm_turns = 0
+        hit_step_limit = False
+        while True:
             if state == State.THINK:
+                # max_iterations limits model turns. Counting every state
+                # transition (THINK/ACT/OBSERVE) left only ~1/3 of it for work.
+                if llm_turns >= self.ctx.max_iterations:
+                    hit_step_limit = True
+                    break
+                llm_turns += 1
                 req = self._build_request()
-                resp = self.provider.complete(req)
+                resp = self._complete(req)
                 tokens += resp.tokens_used
                 self.ctx.emit("think", text=resp.text())
                 assistant = Message(role="assistant", content=list(resp.content))
@@ -330,7 +444,7 @@ class Agent:
                             f"failed; no file was created or changed. You MUST tell the "
                             f"user the action was blocked and never claim it succeeded."
                         )
-                        self.ctx.emit("tool_result", name=call.call_id, output=msg, is_error=True)
+                        self.ctx.emit("tool_result", name=call.call_id, tool=call.name, output=msg, is_error=True)
                         result_msg.add(ContentItem.tool_result(call.call_id, msg, is_error=True))
                         self.ctx.deny(call.call_id)
                         continue
@@ -340,9 +454,11 @@ class Agent:
                             f"The tool call {call.name} was denied by the approval "
                             f"hook and was NOT executed. The operation failed; no file "
                             f"was created or changed. You MUST tell the user the action "
-                            f"was blocked and never claim it succeeded."
+                            f"was blocked and never claim it succeeded. Do not retry it "
+                            f"or a similar command; if you need its output, ask the user "
+                            f"to run it and share the result."
                         )
-                        self.ctx.emit("tool_result", name=call.call_id, output=msg, is_error=True)
+                        self.ctx.emit("tool_result", name=call.call_id, tool=call.name, output=msg, is_error=True)
                         result_msg.add(ContentItem.tool_result(call.call_id, msg, is_error=True))
                         continue
                     to_run.append(call)
@@ -360,10 +476,12 @@ class Agent:
                             results = list(ex.map(_run_one, to_run))
                     else:
                         results = [execute(call, self.ctx) for call in to_run]
+                    names = {call.call_id: call.name for call in to_run}
                     for res in results:
                         tool_calls += 1
                         self.ctx.emit(
-                            "tool_result", name=res.call_id, output=res.output, is_error=res.is_error
+                            "tool_result", name=res.call_id, tool=names.get(res.call_id),
+                            output=res.output, is_error=res.is_error,
                         )
                         result_msg.add(res.to_content())
                         last_result = res.output
@@ -388,7 +506,7 @@ class Agent:
                 if decision.startswith("DONE"):
                     state = State.FINAL
                     final_req = self._build_request()
-                    final_resp = self.provider.complete(final_req)
+                    final_resp = self._complete(final_req)
                     tokens += final_resp.tokens_used
                     self.ctx.add_message(Message(role="assistant", content=list(final_resp.content)))
                     last_result = final_resp.text()
@@ -403,6 +521,16 @@ class Agent:
                 else:
                     # CONTINUE
                     state = State.THINK
+        if hit_step_limit:
+            # Step limit reached without a final answer: ask once more, with
+            # no tools, so the run ends with an answer instead of whatever the
+            # last tool happened to print.
+            final_resp = self._complete(self._wrap_up_request())
+            tokens += final_resp.tokens_used
+            if _has_raw_tool_markup(final_resp.text()):
+                final_resp = self._complete(self._wrap_up_request(retry=True))
+                tokens += final_resp.tokens_used
+            last_result = self._record_wrap_up(final_resp) or last_result
 
         result = AgentResult(
             output=last_result or "(no response)",
@@ -460,8 +588,10 @@ class Agent:
             await self._disconnect_mcp()
 
     async def _arun_inner(self, user_input: str) -> AgentResult:
-        # Resume a previous session by replaying its persisted transcript.
-        if self.session is not None:
+        # Resume a previous session by replaying its persisted transcript --
+        # only on the first run of this Agent. Later runs already hold the
+        # transcript in self.ctx; replaying again would duplicate the history.
+        if self.session is not None and not self.ctx.messages:
             for m in self.session.messages():
                 self.ctx.add_message(m)
         self.ctx.add_message(Message(role="user", content=[ContentItem.text_item(user_input)]))
@@ -481,10 +611,18 @@ class Agent:
         tokens = 0
         last_result = ""
 
-        for _ in range(self.ctx.max_iterations):
+        llm_turns = 0
+        hit_step_limit = False
+        while True:
             if state == State.THINK:
+                # max_iterations limits model turns. Counting every state
+                # transition (THINK/ACT/OBSERVE) left only ~1/3 of it for work.
+                if llm_turns >= self.ctx.max_iterations:
+                    hit_step_limit = True
+                    break
+                llm_turns += 1
                 req = self._build_request()
-                resp = await self.provider.acomplete(req)
+                resp = await self._acomplete(req)
                 tokens += resp.tokens_used
                 self.ctx.emit("think", text=resp.text())
                 assistant = Message(role="assistant", content=list(resp.content))
@@ -523,7 +661,7 @@ class Agent:
                             f"failed; no file was created or changed. You MUST tell the "
                             f"user the action was blocked and never claim it succeeded."
                         )
-                        self.ctx.emit("tool_result", name=call.call_id, output=msg, is_error=True)
+                        self.ctx.emit("tool_result", name=call.call_id, tool=call.name, output=msg, is_error=True)
                         result_msg.add(ContentItem.tool_result(call.call_id, msg, is_error=True))
                         self.ctx.deny(call.call_id)
                         continue
@@ -533,9 +671,11 @@ class Agent:
                             f"The tool call {call.name} was denied by the approval "
                             f"hook and was NOT executed. The operation failed; no file "
                             f"was created or changed. You MUST tell the user the action "
-                            f"was blocked and never claim it succeeded."
+                            f"was blocked and never claim it succeeded. Do not retry it "
+                            f"or a similar command; if you need its output, ask the user "
+                            f"to run it and share the result."
                         )
-                        self.ctx.emit("tool_result", name=call.call_id, output=msg, is_error=True)
+                        self.ctx.emit("tool_result", name=call.call_id, tool=call.name, output=msg, is_error=True)
                         result_msg.add(ContentItem.tool_result(call.call_id, msg, is_error=True))
                         continue
                     to_run.append(call)
@@ -547,10 +687,12 @@ class Agent:
                         )
                     else:
                         results = [await execute_async(call, self.ctx) for call in to_run]
+                    names = {call.call_id: call.name for call in to_run}
                     for res in results:
                         tool_calls += 1
                         self.ctx.emit(
-                            "tool_result", name=res.call_id, output=res.output, is_error=res.is_error
+                            "tool_result", name=res.call_id, tool=names.get(res.call_id),
+                            output=res.output, is_error=res.is_error,
                         )
                         result_msg.add(res.to_content())
                         last_result = res.output
@@ -571,7 +713,7 @@ class Agent:
                 if decision.startswith("DONE"):
                     state = State.FINAL
                     final_req = self._build_request()
-                    final_resp = await self.provider.acomplete(final_req)
+                    final_resp = await self._acomplete(final_req)
                     tokens += final_resp.tokens_used
                     self.ctx.add_message(Message(role="assistant", content=list(final_resp.content)))
                     last_result = final_resp.text()
@@ -585,6 +727,13 @@ class Agent:
                     state = State.THINK
                 else:
                     state = State.THINK
+        if hit_step_limit:
+            final_resp = await self._acomplete(self._wrap_up_request())
+            tokens += final_resp.tokens_used
+            if _has_raw_tool_markup(final_resp.text()):
+                final_resp = await self._acomplete(self._wrap_up_request(retry=True))
+                tokens += final_resp.tokens_used
+            last_result = self._record_wrap_up(final_resp) or last_result
 
         result = AgentResult(
             output=last_result or "(no response)",

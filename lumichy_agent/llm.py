@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
+import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -15,6 +18,94 @@ from typing import Any, Optional
 from dotenv import load_dotenv
 
 from .types import ContentItem, ContentType, Message
+
+# --- Full message log (for testing) -------------------------------------
+# Set LUMICHY_LOG_MESSAGES to a file path to append every LLM request and
+# response, untruncated. Off by default: it contains whole conversations.
+# The API key is never written (it is not in the body).
+# Each call gets an id sent as the X-Request-Id header; an LLM router started
+# with --log-bodies logs the same id, so both logs can be matched up.
+#
+# Each record is a header line followed by indented JSON, so it can be read
+# as is in an editor; read_message_log() parses the file back:
+#
+#   ===== 2026-12-12T10:00:00+0900 request request_id=06d38584a4df4ce1 =====
+#   {
+#     "kind": "request",
+#     ...
+#   }
+LOG_MESSAGES_ENV = "LUMICHY_LOG_MESSAGES"
+_RECORD_HEADER = "===== "
+_wire_lock = threading.Lock()
+
+
+def _wire_write(record: dict[str, Any]) -> None:
+    path = os.environ.get(LOG_MESSAGES_ENV, "").strip()
+    if not path:
+        return
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    record = {"ts": ts, **record}
+    header = f"{_RECORD_HEADER}{ts} {record.get('kind')} request_id={record.get('request_id')} ====="
+    text = f"{header}\n{json.dumps(record, ensure_ascii=False, indent=2, default=str)}\n\n"
+    with _wire_lock:
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(text)
+
+
+def read_message_log(path: str) -> list[dict[str, Any]]:
+    """Parse a LUMICHY_LOG_MESSAGES file back into its records, in order."""
+    records: list[dict[str, Any]] = []
+    lines: list[str] = []
+
+    def flush() -> None:
+        if "".join(lines).strip():
+            records.append(json.loads("".join(lines)))
+        lines.clear()
+
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith(_RECORD_HEADER):
+                flush()
+            else:
+                lines.append(line)
+    flush()
+    return records
+
+
+def _wire_request(provider: str, kwargs: dict[str, Any]) -> Optional[tuple[str, float]]:
+    """Log the request about to be sent and tag it with X-Request-Id.
+
+    Returns (request_id, start time), or None when the log is off.
+    """
+    if not os.environ.get(LOG_MESSAGES_ENV, "").strip():
+        return None
+    request_id = uuid.uuid4().hex[:16]
+    headers = dict(kwargs.get("extra_headers") or {})
+    headers["X-Request-Id"] = request_id
+    kwargs["extra_headers"] = headers
+    body = {k: v for k, v in kwargs.items() if k != "extra_headers"}
+    _wire_write({"kind": "request", "request_id": request_id, "provider": provider,
+                 "headers": headers, "body": body})
+    return request_id, time.perf_counter()
+
+
+def _wire_response(tag: Optional[tuple[str, float]], resp: Any = None, error: Any = None) -> None:
+    if tag is None:
+        return
+    request_id, started = tag
+    record: dict[str, Any] = {"kind": "response", "request_id": request_id,
+                              "elapsed_ms": round((time.perf_counter() - started) * 1000)}
+    if error is not None:
+        record["error"] = f"{type(error).__name__}: {error}"
+    else:
+        # exclude_unset: only the fields the server sent, not the SDK's empty
+        # defaults (refusal/audio/... = None), so it matches the router's log.
+        dump = getattr(resp, "model_dump", None)
+        record["body"] = dump(exclude_unset=True) if callable(dump) else resp
+    _wire_write(record)
 
 
 @dataclass
@@ -37,6 +128,10 @@ class LlmResponse:
     raw: Any = None
     model: str = ""
     tokens_used: int = 0
+    # Why generation stopped, normalised to OpenAI's values ("stop", "length",
+    # "tool_calls", ...). "length" means max_tokens ran out; with reasoning
+    # models that can leave the visible answer completely empty.
+    finish_reason: str = ""
 
     def text(self) -> str:
         return "\n".join(c.text for c in self.content if c.type == ContentType.TEXT)
@@ -81,23 +176,12 @@ class LlmProvider(ABC):
         for m in convo_msgs:
             item: dict[str, Any] = {"role": m.role}
             if m.role == "tool":
-                item["role"] = "tool"
-                # OpenAI expects tool results keyed by tool_call_id on a single content str
-                text_parts, tool_meta = [], None
-                for c in m.content:
-                    if c.type == ContentType.TEXT:
-                        text_parts.append(c.text)
-                    elif c.type == ContentType.TOOL_RESULT:
-                        tool_meta = c.data
-                        # surface the tool output as the message content
-                        text_parts.append(str(c.data.get("output", "")))
-                # Tencent/GLM-compatible providers require list-style content for tool
-                # messages (matching system/user roles), so render uniformly.
-                item["content"] = [{"type": "text", "text": "\n".join(text_parts)}]
-                if tool_meta:
-                    item["tool_call_id"] = tool_meta.get("call_id")
-                if m.name:
-                    item["name"] = m.name
+                # The agent collects every result of one assistant turn into a
+                # single tool Message, but the OpenAI API requires one `tool`
+                # message per tool_call_id: a merged message leaves the other
+                # call ids unanswered and the request is rejected with 400.
+                out.extend(self._openai_tool_messages(m))
+                continue
             else:
                 # assistant / user messages
                 content: list[dict[str, Any]] = []
@@ -119,6 +203,36 @@ class LlmProvider(ABC):
                 item["content"] = content if content else ""
                 if tool_calls:
                     item["tool_calls"] = tool_calls
+            out.append(item)
+        return out
+
+    @staticmethod
+    def _openai_tool_messages(m: Message) -> list[dict[str, Any]]:
+        """Render one agent tool Message as OpenAI `tool` messages, one per result."""
+        texts = [c.text for c in m.content if c.type == ContentType.TEXT and c.text]
+        results = [c for c in m.content if c.type == ContentType.TOOL_RESULT]
+        out: list[dict[str, Any]] = []
+        for i, c in enumerate(results):
+            output = str(c.data.get("output", ""))
+            if i == 0 and texts:
+                # Free text on the message has no call id of its own; keep it
+                # with the first result rather than dropping it.
+                output = "\n".join([*texts, output])
+            # Tencent/GLM-compatible providers require list-style content for
+            # tool messages (matching system/user roles), so render uniformly.
+            item: dict[str, Any] = {
+                "role": "tool",
+                "content": [{"type": "text", "text": output}],
+                "tool_call_id": c.data.get("call_id"),
+            }
+            if m.name:
+                item["name"] = m.name
+            out.append(item)
+        if not results:
+            # No result items: keep the previous behaviour (single message).
+            item = {"role": "tool", "content": [{"type": "text", "text": "\n".join(texts)}]}
+            if m.name:
+                item["name"] = m.name
             out.append(item)
         return out
 
@@ -150,7 +264,13 @@ class OpenAiProvider(LlmProvider):
             kwargs["tool_choice"] = "auto"
         if request.session_id:
             kwargs["extra_headers"] = {"X-Session-Id": request.session_id}
-        resp = self._client.chat.completions.create(**kwargs)
+        tag = _wire_request("openai", kwargs)
+        try:
+            resp = self._client.chat.completions.create(**kwargs)
+        except Exception as e:
+            _wire_response(tag, error=e)
+            raise
+        _wire_response(tag, resp)
         return self._parse_oai(resp)
 
     async def acomplete(self, request: LlmRequest) -> LlmResponse:
@@ -166,7 +286,13 @@ class OpenAiProvider(LlmProvider):
             kwargs["tool_choice"] = "auto"
         if request.session_id:
             kwargs["extra_headers"] = {"X-Session-Id": request.session_id}
-        resp = await self._aclient.chat.completions.create(**kwargs)
+        tag = _wire_request("openai", kwargs)
+        try:
+            resp = await self._aclient.chat.completions.create(**kwargs)
+        except Exception as e:
+            _wire_response(tag, error=e)
+            raise
+        _wire_response(tag, resp)
         return self._parse_oai(resp)
 
     def _parse_oai(self, resp) -> LlmResponse:
@@ -182,6 +308,7 @@ class OpenAiProvider(LlmProvider):
         out = self._split_response(text, tool_calls)
         out.raw = resp
         out.tokens_used = (resp.usage.total_tokens if resp.usage else 0)
+        out.finish_reason = getattr(resp.choices[0], "finish_reason", None) or ""
         return out
 
 
@@ -235,7 +362,13 @@ class AnthropicProvider(LlmProvider):
                 {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
                 for t in request.tools
             ]
-        resp = self._client.messages.create(**kwargs)
+        tag = _wire_request("anthropic", kwargs)
+        try:
+            resp = self._client.messages.create(**kwargs)
+        except Exception as e:
+            _wire_response(tag, error=e)
+            raise
+        _wire_response(tag, resp)
         return self._parse_anthropic(resp)
 
     async def acomplete(self, request: LlmRequest) -> LlmResponse:
@@ -253,7 +386,13 @@ class AnthropicProvider(LlmProvider):
                 {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
                 for t in request.tools
             ]
-        resp = await self._aclient.messages.create(**kwargs)
+        tag = _wire_request("anthropic", kwargs)
+        try:
+            resp = await self._aclient.messages.create(**kwargs)
+        except Exception as e:
+            _wire_response(tag, error=e)
+            raise
+        _wire_response(tag, resp)
         return self._parse_anthropic(resp)
 
     def _parse_anthropic(self, resp) -> LlmResponse:
@@ -267,6 +406,8 @@ class AnthropicProvider(LlmProvider):
         out = self._split_response(text, tool_calls)
         out.raw = resp
         out.tokens_used = (resp.usage.input_tokens + resp.usage.output_tokens if resp.usage else 0)
+        stop = getattr(resp, "stop_reason", None) or ""
+        out.finish_reason = {"max_tokens": "length", "end_turn": "stop", "tool_use": "tool_calls"}.get(stop, stop)
         return out
 
 

@@ -3,6 +3,8 @@
 We use a fake provider to exercise the Agent state machine end-to-end.
 """
 
+import pytest
+
 from lumichy_agent.agent import Agent, State
 from lumichy_agent.context import ExecutionContext
 from lumichy_agent.llm import LlmProvider, LlmRequest, LlmResponse
@@ -572,3 +574,405 @@ def test_resolve_skills_trigger_fallback_without_provider(tmp_path):
 
 
 
+
+
+# --- OpenAI message-contract regressions (found via LLM router integration) ---
+
+
+def test_openai_messages_split_parallel_tool_results():
+    """Each tool result must be its own `tool` message keyed by its call id.
+
+    The agent stores all results of one turn in a single tool Message; sending
+    it merged leaves the other call ids unanswered and OpenAI rejects it (400).
+    """
+    from lumichy_agent.llm import OpenAiProvider
+
+    provider = OpenAiProvider("m", api_key="k", base_url="http://127.0.0.1:1/v1")
+    assistant = Message(role="assistant", content=[
+        ContentItem.tool_call("calculator", {"expression": "1+1"}, "call_a"),
+        ContentItem.tool_call("calculator", {"expression": "2+1"}, "call_b"),
+    ])
+    results = Message(role="tool", content=[
+        ContentItem.tool_result("call_a", "2"),
+        ContentItem.tool_result("call_b", "3"),
+    ])
+    out = provider._openai_messages([Message(role="user", content=[ContentItem.text_item("go")]),
+                                     assistant, results])
+    tools = [m for m in out if m["role"] == "tool"]
+    assert [(m["tool_call_id"], m["content"][0]["text"]) for m in tools] == [("call_a", "2"), ("call_b", "3")]
+    assert [tc["id"] for tc in out[1]["tool_calls"]] == ["call_a", "call_b"]
+
+
+def test_context_optimizer_never_orphans_tool_results():
+    """Truncation keeps tool_calls and their results together and never starts with `tool`."""
+    from lumichy_agent.memory import ContextOptimizer
+
+    system = Message(role="system", content=[ContentItem.text_item("sys")])
+    user = Message(role="user", content=[ContentItem.text_item("calc")])
+    assistant = Message(role="assistant", content=[
+        ContentItem.text_item("y" * 44000),
+        ContentItem.tool_call("calculator", {"expression": "1"}, "call_z"),
+    ])
+    tool = Message(role="tool", content=[ContentItem.tool_result("call_z", "1")])
+    kept = ContextOptimizer.optimize([system, user, assistant, tool], budget_tokens=10000)
+    roles = [m.role for m in kept]
+    assert roles[0] == "system"
+    # the task (latest user message) is re-attached in front of the kept tool group
+    assert roles[1:] == ["user", "assistant", "tool"]
+
+
+def test_context_optimizer_counts_tool_output():
+    """A huge tool result counts toward the budget, so older turns get trimmed."""
+    from lumichy_agent.memory import ContextOptimizer
+
+    old_user = Message(role="user", content=[ContentItem.text_item("old " * 100)])
+    old_answer = Message(role="assistant", content=[ContentItem.text_item("old answer")])
+    user = Message(role="user", content=[ContentItem.text_item("read the file")])
+    assistant = Message(role="assistant", content=[ContentItem.tool_call("read_file", {"path": "a"}, "c1")])
+    tool = Message(role="tool", content=[ContentItem.tool_result("c1", "x" * 40000)])
+    kept = ContextOptimizer.optimize([old_user, old_answer, user, assistant, tool], budget_tokens=10000,
+                                     max_tool_result_tokens=10**9)
+    # the older turn is trimmed; the current task stays
+    assert [m.text() or m.role for m in kept] == ["read the file", "assistant", "tool"]
+
+
+def test_context_optimizer_keeps_system_order():
+    from lumichy_agent.memory import ContextOptimizer
+
+    s1 = Message(role="system", content=[ContentItem.text_item("first")])
+    s2 = Message(role="system", content=[ContentItem.text_item("second")])
+    u = Message(role="user", content=[ContentItem.text_item("hi")])
+    kept = ContextOptimizer.optimize([s1, u, s2])
+    assert [m.text() for m in kept] == ["first", "second", "hi"]
+
+
+def test_agent_reused_with_session_does_not_duplicate_history(tmp_path):
+    provider = RecordingProvider()
+    agent = Agent(provider, context=ExecutionContext(), session_id="dup",
+                  session_store_dir=str(tmp_path))
+    agent.run("first")
+    agent.run("second")
+    users = [m.text() for m in provider.requests[-1].messages if m.role == "user"]
+    assert users == ["first", "second"]
+
+
+class _TruncatingProvider(FakeProvider):
+    """Spends the whole budget 'reasoning' unless max_tokens is large enough."""
+
+    def __init__(self, needed: int):
+        super().__init__()
+        self.needed = needed
+        self.seen: list[int] = []
+
+    def _reply(self, request: LlmRequest) -> LlmResponse:
+        self.seen.append(request.max_tokens)
+        if request.max_tokens < self.needed:
+            return LlmResponse(content=[], finish_reason="length")
+        return LlmResponse(content=[ContentItem.text_item("answer")], finish_reason="stop")
+
+    def complete(self, request: LlmRequest) -> LlmResponse:
+        return self._reply(request)
+
+    async def acomplete(self, request: LlmRequest) -> LlmResponse:
+        return self._reply(request)
+
+
+async def test_agent_retries_once_when_reply_truncated_empty():
+    provider = _TruncatingProvider(needed=8000)
+    agent = Agent(provider, context=ExecutionContext(), max_tokens=2048)
+    assert agent.run("q").output == "answer"
+    assert provider.seen == [2048, 8192]
+    provider.seen.clear()
+    assert (await agent.arun("q2")).output == "answer"
+    assert provider.seen == [2048, 8192]
+
+
+def test_agent_max_tokens_from_env(monkeypatch):
+    monkeypatch.setenv("DEFAULT_MAX_TOKENS", "6000")
+    provider = RecordingProvider()
+    Agent(provider, context=ExecutionContext()).run("hi")
+    assert provider.requests[-1].max_tokens == 6000
+
+
+def test_context_optimizer_keeps_system_prompt_when_truncating():
+    from lumichy_agent.memory import ContextOptimizer
+
+    system = Message(role="system", content=[ContentItem.text_item("sys")])
+    old = Message(role="user", content=[ContentItem.text_item("o" * 44000)])
+    new = Message(role="user", content=[ContentItem.text_item("latest")])
+    kept = ContextOptimizer.optimize([system, old, new], budget_tokens=10000)
+    assert [m.text() for m in kept] == ["sys", "latest"]
+
+
+def test_context_optimizer_keeps_task_during_long_tool_loop():
+    """Regression: a long tool loop must not push the user's request out of the window.
+
+    Seen live: after a few file listings / reads the request ("/fix ...") was
+    trimmed, the model lost its goal and kept calling tools until max_iterations.
+    """
+    from lumichy_agent.memory import ContextOptimizer
+
+    system = Message(role="system", content=[ContentItem.text_item("sys")])
+    task = Message(role="user", content=[ContentItem.text_item("/fix login input is not cleared")])
+    history = [system, task]
+    for i in range(4):
+        history.append(Message(role="assistant", content=[
+            ContentItem.tool_call("bash", {"command": f"cat file{i}"}, f"c{i}a"),
+            ContentItem.tool_call("bash", {"command": f"ls dir{i}"}, f"c{i}b"),
+        ]))
+        history.append(Message(role="tool", content=[
+            ContentItem.tool_result(f"c{i}a", "x" * 12000),
+            ContentItem.tool_result(f"c{i}b", "y" * 4000),
+        ]))
+    kept = ContextOptimizer.optimize(history, budget_tokens=10000)
+    roles = [m.role for m in kept]
+    assert roles[:2] == ["system", "user"]
+    assert kept[1] is task
+    # what follows the task is whole assistant+tool groups, newest last
+    assert roles[2:] and roles[2] == "assistant" and roles[-1] == "tool"
+    assert len(kept) < len(history)  # older groups were trimmed
+
+
+def test_context_optimizer_clips_huge_tool_output_instead_of_dropping_steps():
+    """One huge tool output is shortened, so earlier steps of the loop survive."""
+    from lumichy_agent.memory import ContextOptimizer
+
+    task = Message(role="user", content=[ContentItem.text_item("investigate")])
+    step1 = Message(role="assistant", content=[ContentItem.tool_call("list_directory", {"path": "."}, "s1")])
+    out1 = Message(role="tool", content=[ContentItem.tool_result("s1", "a.py b.py")])
+    step2 = Message(role="assistant", content=[ContentItem.tool_call("search_files", {"q": "login"}, "s2")])
+    huge = "HEAD" + "z" * 200000 + "TAIL"
+    out2 = Message(role="tool", content=[ContentItem.tool_result("s2", huge)])
+    history = [task, step1, out1, step2, out2]
+    kept = ContextOptimizer.optimize(history, budget_tokens=10000)
+    assert [m.role for m in kept] == ["user", "assistant", "tool", "assistant", "tool"]
+    clipped = kept[-1].content[0].data["output"]
+    assert clipped.startswith("HEAD") and clipped.endswith("TAIL")
+    assert "characters omitted" in clipped and len(clipped) < 20000
+    # the agent's own history is untouched
+    assert out2.content[0].data["output"] == huge
+
+
+class _AlwaysToolProvider(FakeProvider):
+    """Keeps asking for a tool until it is offered none, then answers."""
+
+    def __init__(self):
+        super().__init__()
+        self.requests: list[LlmRequest] = []
+
+    def _reply(self, request: LlmRequest) -> LlmResponse:
+        self.requests.append(request)
+        if not request.tools:
+            return LlmResponse(content=[ContentItem.text_item("summary of findings")], finish_reason="stop")
+        call_id = f"c{len(self.requests)}"
+        return LlmResponse(content=[], tool_calls=[{"id": call_id, "name": "calculator", "args": {"expression": "1+1"}}],
+                           finish_reason="tool_calls")
+
+    def complete(self, request: LlmRequest) -> LlmResponse:
+        return self._reply(request)
+
+    async def acomplete(self, request: LlmRequest) -> LlmResponse:
+        return self._reply(request)
+
+
+async def test_agent_wraps_up_when_step_limit_is_reached():
+    """At max_iterations the agent asks once more without tools instead of returning raw tool output."""
+    from lumichy_agent import tools  # noqa: F401  registers calculator
+
+    for run in ("sync", "async"):
+        provider = _AlwaysToolProvider()
+        ctx = ExecutionContext()
+        ctx.max_iterations = 6
+        agent = Agent(provider, context=ctx, dangerously_skip_permissions=True)
+        result = agent.run("loop forever") if run == "sync" else await agent.arun("loop forever")
+        assert result.output == "summary of findings", run
+        final = provider.requests[-1]
+        assert final.tools == []
+        # A user turn: as a trailing system note DeepSeek answered with raw tool-call markup.
+        assert final.messages[-1].role == "user"
+        assert "step limit" in final.messages[-1].text()
+        assert result.messages[-1].role == "assistant"
+        # The wrap-up note is not stored in the agent's history.
+        assert not any(m.role == "user" and "step limit" in m.text() for m in result.messages)
+        # max_iterations counts model turns: 6 turns with tools, then the wrap-up.
+        assert len(provider.requests) == 7, run
+        assert result.tool_calls == 6, run
+
+
+class _MarkupWrapUpProvider(_AlwaysToolProvider):
+    """Answers the wrap-up with DeepSeek's raw DSML tool-call markup `bad_answers` times."""
+
+    DSML = '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="read_file">\n</｜｜DSML｜｜ invoke>'
+
+    def __init__(self, bad_answers: int):
+        super().__init__()
+        self.bad_answers = bad_answers
+
+    def _reply(self, request: LlmRequest) -> LlmResponse:
+        if not request.tools and self.bad_answers > 0:
+            self.requests.append(request)
+            self.bad_answers -= 1
+            return LlmResponse(content=[ContentItem.text_item(self.DSML)], finish_reason="stop")
+        return super()._reply(request)
+
+
+async def test_wrap_up_retries_once_when_model_writes_raw_tool_markup():
+    from lumichy_agent import tools  # noqa: F401
+
+    for run in ("sync", "async"):
+        provider = _MarkupWrapUpProvider(bad_answers=1)
+        ctx = ExecutionContext()
+        ctx.max_iterations = 2
+        agent = Agent(provider, context=ctx, dangerously_skip_permissions=True)
+        result = agent.run("loop") if run == "sync" else await agent.arun("loop")
+        assert result.output == "summary of findings", run
+        assert "plain prose" in provider.requests[-1].messages[-1].text()
+
+
+async def test_wrap_up_never_returns_raw_tool_markup():
+    from lumichy_agent import tools  # noqa: F401
+
+    for run in ("sync", "async"):
+        provider = _MarkupWrapUpProvider(bad_answers=2)
+        ctx = ExecutionContext()
+        ctx.max_iterations = 2
+        agent = Agent(provider, context=ctx, dangerously_skip_permissions=True)
+        result = agent.run("loop") if run == "sync" else await agent.arun("loop")
+        assert "DSML" not in result.output, run
+        assert "error message" in result.output
+        assert "DSML" not in result.messages[-1].text()
+
+
+def test_raw_tool_markup_detection():
+    from lumichy_agent.agent import _has_raw_tool_markup
+
+    assert _has_raw_tool_markup('<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="x">')
+    assert _has_raw_tool_markup('<|DSML| invoke name="x">')
+    assert _has_raw_tool_markup('<tool_call>{"name": "x"}</tool_call>')
+    assert not _has_raw_tool_markup("Run `python -m build` and paste the error.")
+    assert not _has_raw_tool_markup("")
+
+
+def test_denied_tool_result_says_do_not_retry_and_carries_tool_name():
+    from lumichy_agent import tools  # noqa: F401
+
+    provider = _AlwaysToolProvider()
+    ctx = ExecutionContext()
+    ctx.max_iterations = 1
+    agent = Agent(provider, context=ctx, approval_callback=lambda pending: pending.reject())
+    # calculator is not dangerous; force an approval prompt for it
+    agent._authorize = lambda call: False
+    result = agent.run("x")
+    denial = [e for e in result.events if e.kind == "tool_result"][0]
+    assert denial.data["tool"] == "calculator"
+    assert "Do not retry" in denial.data["output"]
+
+
+def test_default_system_prompt_asks_user_for_missing_info():
+    agent = Agent(FakeProvider(), context=ExecutionContext())
+    assert "ask the user" in agent.system_prompt
+
+
+def test_read_file_decodes_utf16_and_bom(tmp_path):
+    from lumichy_agent.tools.builtins import read_file
+
+    (tmp_path / "ps.txt").write_bytes("Collecting pytest\r\n".encode("utf-16"))  # PowerShell 5.1 `>`
+    (tmp_path / "bom.txt").write_bytes("﻿こんにちは".encode("utf-8"))
+    (tmp_path / "plain.txt").write_text("plain", encoding="utf-8")
+    (tmp_path / "bin.dat").write_bytes(b"\x00\x81\xfe\x80")
+    ctx = ExecutionContext(cwd=str(tmp_path))
+    assert read_file("ps.txt", ctx=ctx) == "Collecting pytest\r\n"
+    assert read_file("bom.txt", ctx=ctx) == "こんにちは"
+    assert read_file("plain.txt", ctx=ctx) == "plain"
+    assert read_file("bin.dat", ctx=ctx).startswith("Error reading bin.dat: not a UTF-8/UTF-16 text file")
+
+
+def test_cli_prints_tool_results_live_with_tool_name(capsys):
+    from lumichy_agent.cli import _print_event
+    from lumichy_agent.types import AgentEvent
+
+    _print_event(AgentEvent(kind="tool_result", data={"name": "call_00_x", "tool": "read_file",
+                                                       "output": "line1\nline2"}))
+    _print_event(AgentEvent(kind="tool_result", data={"name": "call_01_y", "output": "no tool name"}))
+    out = capsys.readouterr().out
+    assert "[tool] read_file: line1 line2" in out
+    assert "[tool] call_01_y: no tool name" in out
+
+
+def test_agent_context_budget_from_env(monkeypatch):
+    monkeypatch.setenv("DEFAULT_CONTEXT_TOKENS", "5000")
+    assert Agent(FakeProvider(), context=ExecutionContext()).context_budget_tokens == 5000
+    monkeypatch.delenv("DEFAULT_CONTEXT_TOKENS")
+    assert Agent(FakeProvider(), context=ExecutionContext()).context_budget_tokens == 32000
+
+
+class _FakeCompletions:
+    def __init__(self, fail: bool = False):
+        self.fail = fail
+        self.kwargs = None
+
+    def create(self, **kwargs):
+        self.kwargs = kwargs
+        if self.fail:
+            raise RuntimeError("upstream down")
+        from openai.types.chat import ChatCompletion
+        return ChatCompletion.model_validate({
+            "id": "c1", "object": "chat.completion", "created": 1, "model": "m",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "答え" * 300}}],
+        })
+
+
+def _wire_provider(fail: bool = False):
+    from types import SimpleNamespace
+    from lumichy_agent.llm import OpenAiProvider
+
+    provider = OpenAiProvider(model="auto", api_key="sk-secret", base_url="http://127.0.0.1:1/v1")
+    completions = _FakeCompletions(fail)
+    provider._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    return provider, completions
+
+
+def test_full_messages_are_not_logged_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("LUMICHY_LOG_MESSAGES", raising=False)
+    provider, completions = _wire_provider()
+    provider.complete(LlmRequest(messages=[Message(role="user", content=[ContentItem.text_item("hi")])]))
+    assert "extra_headers" not in completions.kwargs  # no X-Request-Id either
+
+
+def test_full_messages_logged_with_request_id_when_enabled(tmp_path, monkeypatch):
+    from lumichy_agent.llm import read_message_log
+
+    log = tmp_path / "logs" / "agent-messages.log"
+    monkeypatch.setenv("LUMICHY_LOG_MESSAGES", str(log))
+    provider, completions = _wire_provider()
+    long_text = "長い質問" * 500
+    req = LlmRequest(messages=[Message(role="user", content=[ContentItem.text_item(long_text)])],
+                     session_id="s1")
+    provider.complete(req)
+    request, response = read_message_log(str(log))
+    rid = completions.kwargs["extra_headers"]["X-Request-Id"]
+    assert completions.kwargs["extra_headers"]["X-Session-Id"] == "s1"
+    assert request["kind"] == "request" and request["request_id"] == rid
+    assert request["body"]["messages"][0]["content"] == [{"type": "text", "text": long_text}]  # untruncated
+    assert response["kind"] == "response" and response["request_id"] == rid
+    assert response["body"]["choices"][0]["message"]["content"] == "答え" * 300
+    text = log.read_text(encoding="utf-8")
+    assert "sk-secret" not in text
+    # Readable as is: a header line per record, then indented JSON with real Japanese text.
+    assert text.startswith("===== ") and f" request request_id={rid} =====\n{{\n  " in text
+    assert f"\n===== " in text and f" response request_id={rid} =====" in text
+    assert "長い質問" in text
+
+
+def test_full_message_log_records_errors(tmp_path, monkeypatch):
+    from lumichy_agent.llm import read_message_log
+
+    log = tmp_path / "m.log"
+    monkeypatch.setenv("LUMICHY_LOG_MESSAGES", str(log))
+    provider, _ = _wire_provider(fail=True)
+    with pytest.raises(RuntimeError):
+        provider.complete(LlmRequest(messages=[Message(role="user", content=[ContentItem.text_item("hi")])]))
+    request, response = read_message_log(str(log))
+    assert response["request_id"] == request["request_id"]
+    assert response["error"] == "RuntimeError: upstream down"
