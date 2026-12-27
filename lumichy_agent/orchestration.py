@@ -41,6 +41,10 @@ def agent_name(agent: "Agent", index: int) -> str:
     return safe or f"child_{index}"
 
 
+def delegate_tool_name(agent: "Agent", index: int) -> str:
+    return f"delegate_to_{agent_name(agent, index)}"
+
+
 def child_description(agent: "Agent", index: int) -> str:
     """Return a human-readable description for a child agent's delegate tool."""
     desc = getattr(agent, "description", "") or ""
@@ -56,19 +60,23 @@ def _build_delegate_spec(parent: "Agent", child: "Agent", tool_name: str, desc: 
     be awaited concurrently by the runtime's parallel execution path.
     """
 
-    async def _delegate(task: str) -> str:
+    async def _delegate(task: str, ctx=None) -> str:
+        caller = ctx if ctx is not None else parent.ctx
+        # In a conversation made by Agent.new_conversation() use its own copy of
+        # the child; the original would mix the histories of all conversations.
+        target = caller.metadata.get("delegates", {}).get(tool_name, child)
         try:
             # Link the child's trace to the parent when tracing is enabled, so
             # delegated runs are auditable as a hierarchy. The child reuses its
             # own context (independent), but inherits parent_trace_id.
-            if getattr(parent.ctx, "trace_enabled", False):
-                child.ctx.trace_enabled = True
-                child.ctx.parent_trace_id = parent.ctx.trace_id
-                child.ctx.trace = None  # recreate with the linked parent
-                child.ctx.ensure_trace(agent_name=child.name or child.description or "child")
+            if getattr(caller, "trace_enabled", False):
+                target.ctx.trace_enabled = True
+                target.ctx.parent_trace_id = caller.trace_id
+                target.ctx.trace = None  # recreate with the linked parent
+                target.ctx.ensure_trace(agent_name=target.name or target.description or "child")
             # Children are fully independent; give the sub-task to the child's
             # own runtime. ``arun`` is used so the call is awaitable here.
-            result = await child.arun(task)
+            result = await target.arun(task)
             return result.output
         except Exception as e:  # noqa: BLE001
             return f"Delegation to {tool_name} failed: {e}"
@@ -105,7 +113,6 @@ def register_delegate_tools(parent: "Agent") -> None:
     """
     children: Sequence["Agent"] = getattr(parent, "sub_agents", []) or []
     for i, child in enumerate(children):
-        name = agent_name(child, i)
-        tool_name = f"delegate_to_{name}"
+        tool_name = delegate_tool_name(child, i)
         desc = child_description(child, i)
         register(_build_delegate_spec(parent, child, tool_name, desc))

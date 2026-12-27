@@ -155,7 +155,7 @@ Calls that can do harm stop and ask at the console (or go to your
 
 | Asks first | Runs without asking |
 | --- | --- |
-| `write_file`, `execute_python`, `bash` | `calculator`, `web_search` |
+| `write_file`, `execute_python`, `bash` | `calculator`, `web_search`, `remember` / `recall` / `forget`, `rag_search` |
 | `read_file`, `list_directory`, `search_files` outside the working directory, or on files that may hold secrets (`.env`, `*.pem`, `*.key`, …) | the same tools inside the working directory |
 | MCP tools | MCP tools listed in `autoApprove` |
 
@@ -264,32 +264,50 @@ agent can be called as an ordinary tool.
 ### Serving an agent
 
 ```python
-from lumichy_agent.a2a import build_a2a_app
-from lumichy_agent import Agent, build_provider, ExecutionContext
+# server.py -- run it with: uvicorn server:app --port 8000
+import os
 
-agent = Agent(build_provider("openai"), context=ExecutionContext())
-app = build_a2a_app(agent, host="0.0.0.0", port=8000, agent_card_name="my-agent")
-# app is a FastAPI app — run it with `uvicorn` or your ASGI server of choice.
+from lumichy_agent import Agent, ExecutionContext, build_provider
+from lumichy_agent.a2a import build_a2a_app
+
+agent = Agent(build_provider("openai"), context=ExecutionContext(), name="my-agent",
+              description="Answers questions about our docs.")
+app = build_a2a_app(agent, base_url="http://localhost:8000/", api_keys=os.environ["A2A_API_KEY"])
 ```
+
+Clients send the key as `Authorization: Bearer <key>`. Without `api_keys` the
+server refuses to start, unless you pass `allow_unauthenticated=True`. Only the
+Agent Card is public. Put the server behind HTTPS when it is reachable from
+other machines, because the key is sent with every request.
+
+Each conversation (`contextId`) has its own history. To send a follow-up, pass
+the `contextId` of the returned task; without one a new conversation starts.
+Who can see what depends on `api_keys`:
+
+| `api_keys` | Separation |
+| --- | --- |
+| `"key"` | One key for everyone. Conversations have separate histories, but every client can list all tasks and shares the long-term memory. |
+| `{"alice": "key1", "bob": "key2"}` | Each user sees only their own conversations and tasks, and has their own long-term memory. |
+
+All conversations share the agent's working directory, RAG store and code
+execution backend.
 
 ### Calling a remote agent as a tool
 
 ```python
-from lumichy_agent import Agent, build_provider, ExecutionContext
-from lumichy_agent.remote import RemoteAgent, create_remote_tool, create_remote_tool_async
+import os
 
-provider = build_provider("openai")
+from lumichy_agent import Agent, ExecutionContext, build_provider, create_remote_tool
+from lumichy_agent.remote import RemoteAgent
 
-# Point at the remote A2A agent's base URL. Its Agent Card is fetched to
-# populate the tool's name/description automatically.
-remote = RemoteAgent(url="http://localhost:8000")
-tool = create_remote_tool_async(remote)   # async registration
-agent = Agent(
-    provider,
-    context=ExecutionContext(),
-    sub_agents=[remote.as_agent()],  # or add the tool directly via the registry
-)
+# The Agent Card is fetched to fill in the tool's description.
+# In async code, use `await create_remote_tool_async(...)` instead.
+create_remote_tool(RemoteAgent(name="docs", url="http://localhost:8000/", api_key=os.environ["A2A_API_KEY"]))
+
+agent = Agent(build_provider("openai"), context=ExecutionContext())  # can now call remote_docs
 ```
+
+Every call of the tool starts a new conversation on the remote agent.
 
 For a concrete end-to-end example with two communicating agents, see
 `examples/a2a_two_agents.py`.

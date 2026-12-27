@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 
 from dotenv import load_dotenv
 
@@ -31,7 +32,9 @@ async def main() -> None:
         description="An agent for the A2A demo. Answers concisely.",
         system_prompt="You are a helpful assistant. Answer concisely.",
     )
-    app = build_a2a_app(server_agent, base_url="http://localhost:8000/")
+    # Clients must send this key. Use your own secret from the environment.
+    api_key = os.environ.get("A2A_API_KEY") or secrets.token_urlsafe(32)
+    app = build_a2a_app(server_agent, base_url="http://localhost:8000/", api_keys=api_key)
 
     print("=== 1. Agent Card ===")
     card = server_agent.a2a_card if hasattr(server_agent, "a2a_card") else None
@@ -59,7 +62,7 @@ async def main() -> None:
         print("\n=== 3. Send task via A2A client ===")
         # For the in-process test, swap the A2AClient's internal httpx to the
         # ASGI transport.
-        client = A2AClient("http://localhost:8000/")
+        client = A2AClient("http://localhost:8000/", api_key=api_key)
         await client._client.aclose()
         client._client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),

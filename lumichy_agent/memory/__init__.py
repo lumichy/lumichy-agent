@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -170,7 +171,18 @@ class LongTermMemory:
         else:
             self.embed = embed
         self._data: dict[str, dict[str, Any]] = {}
+        self._user_stores: dict[str, "LongTermMemory"] = {}
         self.load()
+
+    def for_user(self, user: str) -> "LongTermMemory":
+        """Return a separate store for ``user``, in a file next to this one."""
+        if user not in self._user_stores:
+            # Hashed: a name may hold path characters, and "Bob" and "bob" would
+            # be the same file on Windows.
+            digest = hashlib.sha256(user.encode("utf-8")).hexdigest()[:16]
+            # Kept, because two instances would overwrite each other's changes.
+            self._user_stores[user] = LongTermMemory(f"{self.path}.{digest}.memory.json", embed=self.embed)
+        return self._user_stores[user]
 
     def load(self) -> None:
         if os.path.exists(self.path):
@@ -355,10 +367,17 @@ def make_memory_tools(mem: Optional[LongTermMemory]) -> list:
     When ``mem`` is None the tools become safe no-ops so the agent never crashes
     if long-term memory was not configured. Keys are auto-generated (UUID) for
     ``remember`` unless the caller supplies one.
+
+    The tool registry is global, so the store of the agent that makes the call
+    (``ctx.metadata["long_term"]``) takes precedence over ``mem``.
     """
     from ..tools.registry import ToolSpec
 
-    def _remember(value: str, tags: str = "", key: str = "") -> str:
+    def _store(ctx) -> Optional[LongTermMemory]:
+        return ctx.metadata.get("long_term", mem) if ctx is not None else mem
+
+    def _remember(value: str, tags: str = "", key: str = "", ctx=None) -> str:
+        mem = _store(ctx)
         if mem is None:
             return "Long-term memory is disabled."
         k = key.strip() or uuid.uuid4().hex[:10]
@@ -366,7 +385,8 @@ def make_memory_tools(mem: Optional[LongTermMemory]) -> list:
         mem.add(k, value, tag_list or None)
         return f"Remembered as '{k}'" + (f" (tags: {tags})" if tags else "")
 
-    def _recall(query: str, top_k: int = 5) -> str:
+    def _recall(query: str, top_k: int = 5, ctx=None) -> str:
+        mem = _store(ctx)
         if mem is None:
             return "Long-term memory is disabled."
         items = mem.recall(query, top_k=top_k)
@@ -374,7 +394,8 @@ def make_memory_tools(mem: Optional[LongTermMemory]) -> list:
             return "No relevant memories found."
         return "\n".join(f"- {k}: {v}" for k, v, _ in items)
 
-    def _forget(key: str) -> str:
+    def _forget(key: str, ctx=None) -> str:
+        mem = _store(ctx)
         if mem is None:
             return "Long-term memory is disabled."
         ok = mem.forget(key)

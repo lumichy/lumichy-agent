@@ -26,6 +26,7 @@ def build_agent_card(
     streaming: bool = True,
     provider: Optional[dict[str, Any]] = None,
     documentation_url: Optional[str] = None,
+    bearer_auth: bool = False,
 ) -> AgentCard:
     """Agent Card を組み立てる。
 
@@ -38,6 +39,7 @@ def build_agent_card(
         streaming: SSEストリーミング対応か。
         provider: プロバイダ情報（任意）。
         documentation_url: ドキュメントURL（任意）。
+        bearer_auth: 呼び出しに Bearer トークンが必要か。
     """
     return AgentCard(
         name=name,
@@ -50,6 +52,8 @@ def build_agent_card(
         skills=skills or [],
         provider=provider,
         documentationUrl=documentation_url,
+        securitySchemes={"bearer": {"type": "http", "scheme": "bearer"}} if bearer_auth else None,
+        security=[{"bearer": []}] if bearer_auth else None,
     )
 
 
@@ -70,7 +74,8 @@ def build_agent_card_from_agent(
         **kwargs: :func:`build_agent_card` へ渡す追加オプション。
     """
     name = getattr(agent, "name", None) or "lumichy-agent"
-    description = getattr(agent, "description", None) or getattr(agent, "system_prompt", "") or "lumichy-agent"
+    # Card は認証なしで誰でも読めるので、system_prompt で代用してはいけない。
+    description = getattr(agent, "description", None) or name
 
     skills: list[AgentSkill] = []
     try:
@@ -148,6 +153,8 @@ def agent_card_from_dict(data: dict[str, Any]) -> AgentCard:
         provider=data.get("provider"),
         documentationUrl=data.get("documentationUrl"),
         iconUrl=data.get("iconUrl"),
+        securitySchemes=data.get("securitySchemes"),
+        security=data.get("security"),
     )
 
 

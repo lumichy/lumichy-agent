@@ -11,6 +11,7 @@ injection, and event streaming so callers can observe every transition.
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import json
 import logging
@@ -221,6 +222,59 @@ class Agent:
             self.ctx.trace_enabled = True
             self.ctx.parent_trace_id = getattr(self, "parent_trace_id", None)
             self.ctx.ensure_trace(agent_name=self.name or self.description or "agent")
+
+    def new_conversation(
+        self,
+        session: Optional[SessionMemory] = None,
+        session_id: Optional[str] = None,
+        user: str = "",
+        _delegates: Optional[dict[str, "Agent"]] = None,
+    ) -> "Agent":
+        """Return an agent with the same setup that shares no conversation state.
+
+        For serving several conversations from one configured agent. History,
+        events and trace start empty; earlier turns come only from ``session``.
+        Sub-agents are copied the same way, so they cannot carry one
+        conversation into another. With ``user``, long-term memory is that
+        user's own store as well.
+
+        Still shared: the working directory, the RAG store, the code execution
+        backend and whatever custom tools keep themselves.
+        """
+        from .orchestration import delegate_tool_name
+
+        other = copy.copy(self)
+        other.ctx = dataclasses.replace(
+            self.ctx,
+            messages=[],
+            metadata=dict(self.ctx.metadata),
+            event_handlers=list(self.ctx.event_handlers),
+            approved_prefixes=set(self.ctx.approved_prefixes),
+            rejected_ids=set(),
+            _events=[],
+            trace_id=uuid.uuid4().hex,
+            trace=None,
+        )
+        other.ctx.ensure_trace(agent_name=self.name or self.description or "agent")
+        other.session = session
+        other.session_id = session_id or (session.session_id if session else None)
+        other._run_cache = {}
+        other._plan_message = None
+        other._mcp_manager = None
+        other._mcp_connected = False
+        if self.long_term is not None and user:
+            other.long_term = self.long_term.for_user(user)
+            other.ctx.metadata["long_term"] = other.long_term
+        # One table for the whole tree: the tool registry is global, so a child
+        # can call its siblings' delegate tools too.
+        delegates = {} if _delegates is None else _delegates
+        other.ctx.metadata["delegates"] = delegates
+        other.sub_agents = []
+        for i, child in enumerate(self.sub_agents):
+            clone = child.new_conversation(user=user, _delegates=delegates)
+            delegates[delegate_tool_name(child, i)] = clone
+            other.sub_agents.append(clone)
+        return other
 
     def _log_event(self, ev: AgentEvent) -> None:
         """Built-in verbose logger, attached to the context when ``verbose=True``.

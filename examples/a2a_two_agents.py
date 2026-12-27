@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 
 from dotenv import load_dotenv
 
@@ -38,7 +39,9 @@ async def main() -> None:
             "the calculation. Respond concisely."
         ),
     )
-    app = build_a2a_app(agent_a, base_url="http://localhost:8000/")
+    # Clients must send this key. Use your own secret from the environment.
+    api_key = os.environ.get("A2A_API_KEY") or secrets.token_urlsafe(32)
+    app = build_a2a_app(agent_a, base_url="http://localhost:8000/", api_keys=api_key)
 
     # ------------------------------------------------------------------
     # Agent B: the side that calls agent A as an A2A client
@@ -64,7 +67,7 @@ async def main() -> None:
     #
     #     # start server with: uvicorn "examples.a2a_server:app" --port 8000
     #     from lumichy_agent.remote import RemoteAgent
-    #     remote = RemoteAgent(name="math-agent", url="http://localhost:8000/")
+    #     remote = RemoteAgent(name="math-agent", url="http://localhost:8000/", api_key=...)
     #     await create_remote_tool_async(remote)
     #
     # In this case RemoteAgent fetches the Agent Card over real HTTP and reflects
@@ -81,6 +84,7 @@ async def main() -> None:
     remote = RemoteAgent(
         name="math-agent",
         url="http://localhost:8000/",              # the URL used in production
+        api_key=api_key,
         transport=httpx.ASGITransport(app=app),     # in-process substitute for testing
     )
     await create_remote_tool_async(remote)

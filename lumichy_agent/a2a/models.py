@@ -385,6 +385,8 @@ class AgentCard:
     provider: Optional[dict[str, Any]] = None
     documentationUrl: Optional[str] = None
     iconUrl: Optional[str] = None
+    securitySchemes: Optional[dict[str, Any]] = None
+    security: Optional[list[dict[str, list[str]]]] = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -403,6 +405,10 @@ class AgentCard:
             d["documentationUrl"] = self.documentationUrl
         if self.iconUrl:
             d["iconUrl"] = self.iconUrl
+        if self.securitySchemes:
+            d["securitySchemes"] = self.securitySchemes
+        if self.security:
+            d["security"] = self.security
         return d
 
 
