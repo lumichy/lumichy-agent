@@ -390,10 +390,12 @@ class A2AServer:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=0.5)
                     yield self._sse(event)
-                    if self.store.get(task.id).is_terminal:
+                    # store の状態で判断すると、キューに残った最終結果を送る前に終わることがある。
+                    status = event.task.status if event.task else event.statusUpdate.status
+                    if status.state.is_terminal:
                         break
                 except asyncio.TimeoutError:
-                    if self.store.get(task.id).is_terminal:
+                    if queue.empty() and self.store.get(task.id).is_terminal:
                         break
         finally:
             self._subscribers.setdefault(task.id, []).remove(queue)

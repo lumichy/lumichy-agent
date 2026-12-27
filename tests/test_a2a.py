@@ -238,6 +238,17 @@ async def test_cancel_ends_the_waiting_request_and_the_conversation_goes_on():
     assert server._running_tasks == {}
 
 
+async def test_stream_delivers_the_result_even_when_the_task_ends_first():
+    server = make_server()
+    task, message = server._accept({"message": {"role": "user", "parts": [{"text": "hi"}]}}, "alice")
+    states = []
+    async for line in server._stream(task, message):
+        event = json.loads(line[len("data:"):])
+        states.append((event.get("task") or event["statusUpdate"])["status"]["state"])
+        await asyncio.sleep(0.1)  # a slow reader: the task finishes meanwhile
+    assert states == ["working", "working", "completed"]
+
+
 async def test_failed_task_is_reported_and_can_be_followed_up():
     server = make_server()
     async with client(server, "key-a") as a:
