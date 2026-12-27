@@ -976,3 +976,124 @@ def test_full_message_log_records_errors(tmp_path, monkeypatch):
     request, response = read_message_log(str(log))
     assert response["request_id"] == request["request_id"]
     assert response["error"] == "RuntimeError: upstream down"
+
+
+# --- interactive chat ----------------------------------------------------
+
+
+def _run_chat(monkeypatch, tmp_path, provider, inputs, *argv):
+    """Run `lumichy-agent chat <argv>` with scripted input; an exception in ``inputs`` is raised."""
+    from lumichy_agent import cli
+
+    feed = iter(inputs)
+
+    def fake_input(prompt=""):
+        item = next(feed, EOFError())
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setattr(cli, "_provider", lambda: provider)
+    monkeypatch.setattr("sys.argv", ["lumichy-agent", "chat", *argv])
+    cli.main()
+
+
+def _user_texts(request):
+    return [m.text() for m in request.messages if m.role == "user"]
+
+
+def test_chat_keeps_history_and_session_across_turns(tmp_path, monkeypatch, capsys):
+    provider = RecordingProvider()
+    _run_chat(monkeypatch, tmp_path, provider, ["one", "", "/fix two", "/exit", "never"])
+    # Unknown /commands go to the agent (an LLM router may have rules for them).
+    assert [_user_texts(r) for r in provider.requests] == [["one"], ["one", "/fix two"]]
+    ids = {r.session_id for r in provider.requests}
+    assert len(ids) == 1 and None not in ids
+    sid = ids.pop()
+    assert f"--session {sid}" in capsys.readouterr().out
+
+    # A later chat with the same id continues the conversation.
+    again = RecordingProvider()
+    _run_chat(monkeypatch, tmp_path, again, ["three"], "--session", sid)
+    assert _user_texts(again.requests[0]) == ["one", "/fix two", "three"]
+    assert "continuing (4 messages)" in capsys.readouterr().out
+
+
+def test_chat_new_starts_a_separate_session(tmp_path, monkeypatch):
+    provider = RecordingProvider()
+    _run_chat(monkeypatch, tmp_path, provider, ["/new", "two"], "one", "-i")
+    assert [_user_texts(r) for r in provider.requests] == [["one"], ["two"]]
+    assert provider.requests[0].session_id != provider.requests[1].session_id
+
+
+def test_chat_multi_line_message(tmp_path, monkeypatch):
+    provider = RecordingProvider()
+    _run_chat(monkeypatch, tmp_path, provider, ['"""fix this', "  line 2", 'line 3"""', '"""one line"""'])
+    assert _user_texts(provider.requests[-1]) == ["fix this\n  line 2\nline 3", "one line"]
+
+
+def test_one_shot_chat_does_not_prompt(tmp_path, monkeypatch, capsys):
+    provider = RecordingProvider()
+    _run_chat(monkeypatch, tmp_path, provider, [AssertionError("must not read input")], "one")
+    assert "Answer: Hello from fake." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("error, shown", [(KeyboardInterrupt(), "[stopped]"), (RuntimeError("boom"), "RuntimeError: boom")])
+def test_chat_survives_interrupted_tool_call(tmp_path, monkeypatch, capsys, error, shown):
+    """Ctrl+C or an error mid-turn: the chat goes on and every tool call has a result."""
+    from lumichy_agent.types import ContentType
+
+    class ToolThenAnswer(RecordingProvider):
+        async def acomplete(self, request):
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                return LlmResponse(content=[], tool_calls=[{"id": "c1", "name": "calculator", "args": {"expression": "1+1"}}])
+            return LlmResponse(content=[ContentItem.text_item("ok")])
+
+    def broken(self, call):
+        raise error
+
+    provider = ToolThenAnswer()
+    monkeypatch.setattr(Agent, "_authorize", broken)
+    _run_chat(monkeypatch, tmp_path, provider, ["one", "two"])
+    out = capsys.readouterr().out
+    assert shown in out and "agent> ok" in out
+    results = [c.data for m in provider.requests[1].messages for c in m.content if c.type == ContentType.TOOL_RESULT]
+    assert [r["call_id"] for r in results] == ["c1"]
+    assert _user_texts(provider.requests[1]) == ["one", "two"]
+
+
+def test_plan_of_previous_turn_is_replaced(monkeypatch):
+    from lumichy_agent import agent as agent_module
+
+    class FakePlan:
+        def __init__(self, goal):
+            self.goal = goal
+
+        def render(self):
+            return f"PLAN {self.goal}"
+
+    monkeypatch.setattr(agent_module, "create_plan", lambda provider, goal: FakePlan(goal))
+    provider = RecordingProvider()
+    agent = Agent(provider, context=ExecutionContext(), use_planning=True)
+    agent.run("one")
+    agent.run("two")
+    plans = [m.text() for m in provider.requests[-1].messages if m.text().startswith("PLAN")]
+    assert plans == ["PLAN two"]
+
+
+def test_chat_hides_only_idle_connection_resets(caplog):
+    import asyncio
+
+    from lumichy_agent.cli import _on_loop_error
+
+    loop = asyncio.new_event_loop()
+    try:
+        _on_loop_error(loop, {"message": "Exception in callback", "exception": ConnectionResetError(10054, "reset")})
+        assert not caplog.records
+        _on_loop_error(loop, {"message": "Exception in callback", "exception": ValueError("real bug")})
+        assert "Exception in callback" in caplog.text
+    finally:
+        loop.close()

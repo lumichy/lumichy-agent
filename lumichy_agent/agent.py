@@ -105,6 +105,7 @@ class Agent:
         self.max_tokens = max_tokens or int(os.environ.get("DEFAULT_MAX_TOKENS") or 2048)
         self.ctx = context or ExecutionContext()
         self.system_prompt = system_prompt
+        self._plan_message: Optional[Message] = None  # the current run's plan (use_planning)
         self.use_planning = use_planning
         self.skills_prompt = skills_prompt
         # Load the skill catalog (name + description + triggers only) at init
@@ -365,6 +366,38 @@ class Agent:
             resp = await self.provider.acomplete(self._retry_request(req))
         return resp
 
+    def _set_plan_message(self, plan: Plan) -> None:
+        """Put this run's plan into the context, replacing the previous run's.
+
+        System messages are never trimmed, so in a multi-turn chat the plans of
+        finished tasks would otherwise pile up and compete with the current one.
+        """
+        old = self._plan_message
+        self.ctx.messages[:] = [m for m in self.ctx.messages if m is not old]
+        self._plan_message = Message(role="system", content=[ContentItem.text_item(plan.render())])
+        self.ctx.add_message(self._plan_message)
+
+    def close_interrupted_turn(self, reason: str) -> None:
+        """Make the history valid again after run()/arun() was cut short.
+
+        Call it when a run raised (Ctrl+C, LLM error) and the same agent will be
+        used again. If the last message holds tool calls that got no result, the
+        next request would be rejected with 400, so answer them with a note.
+        Everything done so far is kept, and the session is saved.
+        """
+        last = self.ctx.messages[-1] if self.ctx.messages else None
+        calls = [c for c in last.content if c.type == ContentType.TOOL_CALL] if last else []
+        if calls:
+            note = Message(role="tool")
+            text = f"No result: {reason}. The tool may or may not have been executed."
+            for c in calls:
+                note.add(ContentItem.tool_result(c.data["call_id"], text, is_error=True))
+            self.ctx.add_message(note)
+            if self.session:
+                self.session.add(note)
+        if self.session is not None:
+            self.session.save()
+
     def run(self, user_input: str) -> AgentResult:
         # Resume a previous session by replaying its persisted transcript --
         # only on the first run of this Agent. Later runs already hold the
@@ -382,7 +415,7 @@ class Agent:
         if self.use_planning:
             plan = create_plan(self.provider, user_input)
             self.ctx.emit("plan", plan=plan.render())
-            self.ctx.add_message(Message(role="system", content=[ContentItem.text_item(plan.render())]))
+            self._set_plan_message(plan)
 
         state = State.THINK
         tool_calls = 0
@@ -508,7 +541,10 @@ class Agent:
                     final_req = self._build_request()
                     final_resp = self._complete(final_req)
                     tokens += final_resp.tokens_used
-                    self.ctx.add_message(Message(role="assistant", content=list(final_resp.content)))
+                    final_msg = Message(role="assistant", content=list(final_resp.content))
+                    self.ctx.add_message(final_msg)
+                    if self.session:
+                        self.session.add(final_msg)
                     last_result = final_resp.text()
                     break
                 elif decision.startswith("FAIL"):
@@ -604,7 +640,7 @@ class Agent:
         if self.use_planning:
             plan = await acreate_plan(self.provider, user_input)
             self.ctx.emit("plan", plan=plan.render())
-            self.ctx.add_message(Message(role="system", content=[ContentItem.text_item(plan.render())]))
+            self._set_plan_message(plan)
 
         state = State.THINK
         tool_calls = 0
@@ -715,7 +751,10 @@ class Agent:
                     final_req = self._build_request()
                     final_resp = await self._acomplete(final_req)
                     tokens += final_resp.tokens_used
-                    self.ctx.add_message(Message(role="assistant", content=list(final_resp.content)))
+                    final_msg = Message(role="assistant", content=list(final_resp.content))
+                    self.ctx.add_message(final_msg)
+                    if self.session:
+                        self.session.add(final_msg)
                     last_result = final_resp.text()
                     break
                 elif decision.startswith("FAIL"):

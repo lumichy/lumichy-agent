@@ -7,25 +7,28 @@ existing safety model instead of reinventing it:
   they pass through the *same* approval flow (PendingToolCall / approval_callback
   / built-in prompt) and PreToolUse hooks as every other risky tool.
 * A backend is chosen per-Agent via ``Agent(code_execution="local" | "e2b")``.
-  With no backend enabled the tools report they are disabled rather than silently
-  running anything.
+  With no backend enabled the tools are not offered to the model, and report
+  they are disabled if called anyway.
 
-Local backend runs code in a subprocess rooted at the agent's working directory
-(``ctx.cwd``) with a timeout, keeping secrets/files outside that dir untouched.
+Local backend runs code in a subprocess started in the agent's working directory
+(``ctx.cwd``) with a timeout. It is NOT isolated: the code has the user's own
+permissions (files, network, environment). The approval prompt is the safeguard.
 E2B backend spins up a disposable cloud sandbox (requires ``e2b-code-interpreter``
 and ``E2B_API_KEY``); it is imported lazily so the dependency is optional.
 """
 
 from __future__ import annotations
 
+import locale
+import signal
 import subprocess
 import sys
 import tempfile
 import os
-import re
+import time
 from typing import Optional
 
-from .registry import tool
+from .registry import get_tool, tool
 
 # Environment variable that carries the E2B API key. Callers do NOT pass the
 # secret into the Agent; the E2B backend reads it from the environment (or a
@@ -61,11 +64,12 @@ _ACTIVE_BACKEND: Optional["SandboxBackend"] = None
 class SandboxBackend:
     """Runs code/commands safely, rooted at a working directory.
 
-    Besides code execution, the backend also owns the filesystem so that file
-    tools (write/read/list) operate in the *same* space as code execution. This
-    keeps ``write_file`` -> ``execute_python`` consistent: with an E2B backend
-    both touch the cloud sandbox, and with a local backend both touch ``cwd``.
+    A backend with its own filesystem (``has_own_files``, e.g. E2B) also provides
+    the file operations, so that ``write_file`` -> ``execute_python`` touch the
+    same space. The local backend shares ``cwd`` with the normal file tools.
     """
+
+    has_own_files = False
 
     def __init__(self, cwd: str):
         self.cwd = cwd
@@ -89,45 +93,58 @@ class SandboxBackend:
         raise NotImplementedError
 
 
+def _decode_output(data: bytes) -> str:
+    """Decode program output: UTF-8, else the system code page (e.g. cp932 from cmd)."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode(locale.getpreferredencoding(False), errors="replace")
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill the process and everything it started. Killing only the shell would
+    leave its children running and holding the output pipes open."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    proc.kill()
+
+
+def _run_process(command, timeout: float, **kwargs) -> str:
+    """Run a command and return its stdout + stderr; stop it on timeout or Ctrl+C."""
+    proc = subprocess.Popen(
+        command,
+        # Not the chat's own stdin: the program would swallow the user's typing.
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=os.name != "nt",
+        **kwargs,
+    )
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                # Short waits, so that Ctrl+C is noticed on Windows too.
+                out, err = proc.communicate(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    _kill_tree(proc)
+                    return f"Error: timed out after {timeout:g}s and was stopped"
+    except BaseException:
+        _kill_tree(proc)
+        raise
+    text = (_decode_output(out) + _decode_output(err)).replace("\r\n", "\n").strip()
+    return text or f"(exit {proc.returncode}, no output)"
+
+
 class LocalSandbox(SandboxBackend):
-    """Execute in a local subprocess, confined to ``cwd`` with a timeout."""
-
-    def write_file(self, path: str, content: str) -> str:
-        full = os.path.join(self.cwd, path)
-        os.makedirs(os.path.dirname(full) or ".", exist_ok=True)
-        with open(full, "w", encoding="utf-8") as f:
-            f.write(content)
-        return f"Wrote {len(content)} chars to {path}"
-
-    def read_file(self, path: str) -> str:
-        full = os.path.join(self.cwd, path)
-        with open(full, "r", encoding="utf-8") as f:
-            return f.read()
-
-    def list_directory(self, path: str = ".") -> str:
-        full = os.path.join(self.cwd, path)
-        return "\n".join(sorted(os.listdir(full)))
-
-    def search_files(self, pattern: str, path: str = ".") -> str:
-        base = self.cwd
-        root = os.path.join(base, path)
-        regex = re.compile(pattern)
-        matches = []
-        for dirpath, _, files in os.walk(root):
-            for fn in files:
-                fp = os.path.join(dirpath, fn)
-                try:
-                    with open(fp, "r", encoding="utf-8", errors="ignore") as f:
-                        for i, line in enumerate(f, 1):
-                            if regex.search(line):
-                                matches.append(
-                                    f"{os.path.relpath(fp, base)}:{i}: {line.rstrip()}"
-                                )
-                except Exception:  # noqa: BLE001
-                    continue
-                if len(matches) > 50:
-                    break
-        return "\n".join(matches) or "No matches."
+    """Execute in a local subprocess started in ``cwd``, with a timeout. Not isolated."""
 
     def run_python(self, code: str, timeout: float = 30.0) -> str:
         with tempfile.NamedTemporaryFile(
@@ -136,17 +153,9 @@ class LocalSandbox(SandboxBackend):
             fh.write(code)
             path = fh.name
         try:
-            proc = subprocess.run(
-                [sys.executable, path],
-                cwd=self.cwd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-            out = (proc.stdout or "") + (proc.stderr or "")
-            return out.strip() or f"(exit {proc.returncode}, no output)"
-        except subprocess.TimeoutExpired:
-            return f"Error: code execution timed out after {timeout}s"
+            # UTF-8 output: the Windows code page cannot print e.g. emoji.
+            env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+            return _run_process([sys.executable, path], timeout, cwd=self.cwd, env=env)
         except Exception as e:  # noqa: BLE001
             return f"Error: {e}"
         finally:
@@ -157,24 +166,15 @@ class LocalSandbox(SandboxBackend):
 
     def run_bash(self, command: str, timeout: float = 30.0) -> str:
         try:
-            proc = subprocess.run(
-                command,
-                shell=True,
-                cwd=self.cwd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-            out = (proc.stdout or "") + (proc.stderr or "")
-            return out.strip() or f"(exit {proc.returncode}, no output)"
-        except subprocess.TimeoutExpired:
-            return f"Error: command timed out after {timeout}s"
+            return _run_process(command, timeout, cwd=self.cwd, shell=True)
         except Exception as e:  # noqa: BLE001
             return f"Error: {e}"
 
 
 class E2BSandbox(SandboxBackend):
     """Execute inside a disposable E2B cloud sandbox (optional dependency)."""
+
+    has_own_files = True
 
     def __init__(self, cwd: str):
         super().__init__(cwd)
@@ -285,6 +285,13 @@ def enable_code_execution(backend: str, cwd: str) -> None:
         _ACTIVE_BACKEND = E2BSandbox(cwd)
     else:
         raise ValueError(f"Unknown code_execution backend: {backend!r} (use 'local' or 'e2b')")
+    # Tell the model which shell it is really talking to.
+    shell = "Windows cmd.exe, not bash: use cmd syntax" if backend == "local" and os.name == "nt" else "a POSIX shell"
+    get_tool("bash").description = f"Run a shell command and return its output. The shell is {shell}."
+
+
+def _is_enabled() -> bool:
+    return _ACTIVE_BACKEND is not None
 
 
 def _backend() -> SandboxBackend:
@@ -298,9 +305,10 @@ def _backend() -> SandboxBackend:
     description=(
         "Run Python code in a sandboxed environment and return its output. "
         "Use for computation, data processing, or testing snippets. "
-        "Requires code execution to be enabled by the host."
+        "Print the results you need: only the output is returned."
     ),
     dangerous=True,
+    enabled=_is_enabled,
 )
 def execute_python(code: str, ctx=None) -> str:
     """Execute Python code in the sandbox and return stdout/stderr.
@@ -319,11 +327,9 @@ def execute_python(code: str, ctx=None) -> str:
 
 @tool(
     name="bash",
-    description=(
-        "Run a shell command in a sandboxed environment and return its output. "
-        "Requires code execution to be enabled by the host."
-    ),
+    description="Run a shell command and return its output.",
     dangerous=True,
+    enabled=_is_enabled,
 )
 def bash(command: str, ctx=None) -> str:
     """Execute a shell command in the sandbox and return stdout/stderr.

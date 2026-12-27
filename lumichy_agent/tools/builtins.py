@@ -15,19 +15,17 @@ from .registry import tool
 
 
 def _sandbox_backend():
-    """Return the active sandbox backend, or None if code execution is off.
+    """Return the active sandbox backend if it has its own filesystem, else None.
 
-    When a backend is enabled (``code_execution`` was set on the Agent), file
-    tools operate inside that backend's filesystem so ``write_file`` results
-    are visible to ``execute_python``/``bash``. Without a backend the tools use
-    the local filesystem rooted at the working directory.
+    With a remote backend (e2b) the file tools operate inside the sandbox so
+    ``write_file`` results are visible to ``execute_python``/``bash``. The local
+    backend runs in the working directory itself, so the tools below already
+    see the same files.
     """
-    try:
-        from .sandbox import _backend
+    from . import sandbox
 
-        return _backend()
-    except Exception:  # noqa: BLE001 - backend disabled
-        return None
+    backend = sandbox._ACTIVE_BACKEND
+    return backend if backend is not None and backend.has_own_files else None
 
 
 @tool(name="calculator", description="Evaluate a single-line arithmetic expression safely. Example: '2**10 + sqrt(144)'.")

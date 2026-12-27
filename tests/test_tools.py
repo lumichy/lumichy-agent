@@ -6,7 +6,7 @@ These run without any LLM credentials.
 from lumichy_agent.tools.registry import execute, get_tool, schemas
 from lumichy_agent.types import ToolCall
 from lumichy_agent.rag import VectorStore
-from lumichy_agent.memory import LongTermMemory
+from lumichy_agent.memory import LongTermMemory, make_memory_tools
 
 
 def test_calculator_evaluates():
@@ -17,8 +17,10 @@ def test_calculator_evaluates():
 
 def test_registry_exposes_builtins():
     names = {s["name"] for s in schemas()}
-    for expected in {"calculator", "read_file", "web_search", "remember", "recall"}:
+    for expected in {"calculator", "read_file", "web_search"}:
         assert expected in names
+    # Memory tools are not built in: an Agent with long-term memory registers them.
+    assert {t.name for t in make_memory_tools(None)} == {"remember", "recall", "forget"}
 
 
 def test_file_roundtrip(tmp_path):

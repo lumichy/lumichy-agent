@@ -25,6 +25,8 @@ class ToolSpec:
     func: FuncType
     parameters: dict[str, Any] = field(default_factory=dict)
     dangerous: bool = False
+    # When set and it returns False, the tool is not offered to the model.
+    enabled: Optional[Callable[[], bool]] = None
 
     def schema(self) -> dict[str, Any]:
         return {
@@ -155,7 +157,12 @@ def _infer_schema(func: Callable[..., str]) -> dict[str, Any]:
     return {"type": "object", "properties": props, "required": required}
 
 
-def tool(name: Optional[str] = None, description: str = "", dangerous: bool = False):
+def tool(
+    name: Optional[str] = None,
+    description: str = "",
+    dangerous: bool = False,
+    enabled: Optional[Callable[[], bool]] = None,
+):
     def decorator(func: Callable[..., str]) -> Callable[..., str]:
         tname = name or func.__name__
         spec = ToolSpec(
@@ -164,6 +171,7 @@ def tool(name: Optional[str] = None, description: str = "", dangerous: bool = Fa
             func=func,
             parameters=_infer_schema(func),
             dangerous=dangerous,
+            enabled=enabled,
         )
         _REGISTRY[tname] = spec
         return func
@@ -183,7 +191,7 @@ def all_tools() -> list[ToolSpec]:
 
 
 def schemas() -> list[dict[str, Any]]:
-    return [t.schema() for t in _REGISTRY.values()]
+    return [t.schema() for t in _REGISTRY.values() if t.enabled is None or t.enabled()]
 
 
 def execute(call: ToolCall, context=None) -> ToolResult:

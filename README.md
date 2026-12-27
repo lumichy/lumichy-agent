@@ -151,7 +151,9 @@ awaitable out of the box.
 ## Sandboxed code execution
 
 Enable code execution to give the agent `execute_python` and `bash` tools. They
-run either locally (default) or inside an isolated E2B sandbox. The file tools
+run either locally (default) or inside an isolated E2B sandbox. The local
+backend is not isolated: approved code runs with your own permissions. From the
+CLI, use `lumichy-agent chat --code-execution local` (or `e2b`). The file tools
 (`write_file`, `read_file`, `list_directory`, `search_files`) transparently use
 the active backend, so files the agent generates are always visible to it —
 even when running in the remote sandbox.
