@@ -18,6 +18,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from .textsearch import CJK_CHARS, tokenize
+
 
 @dataclass
 class Chunk:
@@ -25,13 +27,6 @@ class Chunk:
     vector: list[float]
     source: str = ""
     metadata: dict = field(default_factory=dict)
-
-
-_STOP = set("the a an and or of to in on for is are be with as at by from".split())
-
-
-def tokenize(text: str) -> list[str]:
-    return [w for w in re.findall(r"[a-z0-9一-鿿]+", text.lower()) if w not in _STOP]
 
 
 def _bow_embed(text: str, vocab: dict[str, int]) -> list[float]:
@@ -62,7 +57,7 @@ def _has_cjk(text: str) -> bool:
     word-based chunking collapses the whole document into one chunk. We detect
     CJK presence and fall back to character-based chunking instead.
     """
-    cjk = sum(1 for ch in text if "一" <= ch <= "鿿")
+    cjk = len(re.findall(f"[{CJK_CHARS}]", text))
     return cjk > 0 and cjk >= len(text) * 0.1
 
 

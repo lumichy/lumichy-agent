@@ -84,9 +84,14 @@ class ToolCall:
     call_id: str
     name: str
     args: dict[str, Any]
+    # Set when the model's arguments were unusable; the call must not be executed.
+    args_error: Optional[str] = None
 
     def to_content(self) -> ContentItem:
-        return ContentItem.tool_call(self.name, self.args, self.call_id)
+        item = ContentItem.tool_call(self.name, self.args, self.call_id)
+        if self.args_error:
+            item.data["args_error"] = self.args_error
+        return item
 
 
 @dataclass

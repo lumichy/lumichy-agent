@@ -37,7 +37,8 @@ _JUDGE_PROMPT = (
 
 
 def evaluate(provider: LlmProvider, case: EvalCase, answer: str) -> EvalScore:
-    prompt = _JUDGE_PROMPT.format(criterion=case.criterion)
+    # Not str.format(): the prompt contains literal JSON braces.
+    prompt = _JUDGE_PROMPT.replace("{criterion}", case.criterion)
     user = f"Question: {case.question}\nAnswer: {answer}"
     if case.reference:
         user += f"\nReference: {case.reference}"
@@ -45,7 +46,7 @@ def evaluate(provider: LlmProvider, case: EvalCase, answer: str) -> EvalScore:
     import json
     raw = provider.complete(req).text()
     try:
-        obj = json.loads(raw.strip().split("```")[-1].strip("`"))
+        obj = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])  # tolerate ``` fences and prose
         score = float(obj.get("score", 0.0))
         rationale = obj.get("rationale", "")
     except Exception:  # noqa: BLE001

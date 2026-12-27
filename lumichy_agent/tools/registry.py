@@ -27,6 +27,12 @@ class ToolSpec:
     dangerous: bool = False
     # When set and it returns False, the tool is not offered to the model.
     enabled: Optional[Callable[[], bool]] = None
+    # For tools that are only sometimes dangerous: called with (args, ctx) and
+    # returns True when this particular call needs approval.
+    needs_approval: Optional[Callable[[dict[str, Any], Any], bool]] = None
+
+    def requires_approval(self, args: dict[str, Any], ctx: Any = None) -> bool:
+        return self.dangerous or (self.needs_approval is not None and self.needs_approval(args, ctx))
 
     def schema(self) -> dict[str, Any]:
         return {
@@ -162,6 +168,7 @@ def tool(
     description: str = "",
     dangerous: bool = False,
     enabled: Optional[Callable[[], bool]] = None,
+    needs_approval: Optional[Callable[[dict[str, Any], Any], bool]] = None,
 ):
     def decorator(func: Callable[..., str]) -> Callable[..., str]:
         tname = name or func.__name__
@@ -172,6 +179,7 @@ def tool(
             parameters=_infer_schema(func),
             dangerous=dangerous,
             enabled=enabled,
+            needs_approval=needs_approval,
         )
         _REGISTRY[tname] = spec
         return func
@@ -194,6 +202,19 @@ def schemas() -> list[dict[str, Any]]:
     return [t.schema() for t in _REGISTRY.values() if t.enabled is None or t.enabled()]
 
 
+# Longest tool output kept in the conversation. The request sent to the model is
+# shortened much further (see ContextOptimizer); this keeps one runaway result
+# from filling memory and the session file.
+MAX_OUTPUT_CHARS = 100_000
+
+
+def _limit_output(text: str) -> str:
+    if len(text) <= MAX_OUTPUT_CHARS:
+        return text
+    head, tail = MAX_OUTPUT_CHARS * 2 // 3, MAX_OUTPUT_CHARS // 3
+    return f"{text[:head]}\n... [{len(text) - head - tail} characters omitted] ...\n{text[-tail:]}"
+
+
 def execute(call: ToolCall, context=None) -> ToolResult:
     spec = _REGISTRY.get(call.name)
     if spec is None:
@@ -205,7 +226,7 @@ def execute(call: ToolCall, context=None) -> ToolResult:
     # exceptions, returning an error string instead of crashing the loop when
     # the LLM emits a malformed or incomplete tool call (e.g. write_file({})).
     raw = spec.call(kwargs)
-    return ToolResult(call.call_id, raw)
+    return ToolResult(call.call_id, _limit_output(raw))
 
 
 async def execute_async(call: ToolCall, context=None) -> ToolResult:
@@ -217,4 +238,4 @@ async def execute_async(call: ToolCall, context=None) -> ToolResult:
     if "ctx" in inspect.signature(spec.func).parameters or "context" in inspect.signature(spec.func).parameters:
         kwargs["ctx"] = context
     raw = await spec.call_async(kwargs)
-    return ToolResult(call.call_id, raw)
+    return ToolResult(call.call_id, _limit_output(raw))

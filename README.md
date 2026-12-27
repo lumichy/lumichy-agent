@@ -148,6 +148,21 @@ Every `LlmProvider` exposes both `complete()` (sync) and `acomplete()` (async);
 the base class provides a threaded fallback so even custom providers are
 awaitable out of the box.
 
+## Approval
+
+Calls that can do harm stop and ask at the console (or go to your
+`approval_callback`). The prompt shows the complete arguments.
+
+| Asks first | Runs without asking |
+| --- | --- |
+| `write_file`, `execute_python`, `bash` | `calculator`, `web_search` |
+| `read_file`, `list_directory`, `search_files` outside the working directory, or on files that may hold secrets (`.env`, `*.pem`, `*.key`, …) | the same tools inside the working directory |
+| MCP tools | MCP tools listed in `autoApprove` |
+
+```json
+{"mcpServers": {"weather": {"command": "python", "args": ["server.py"], "autoApprove": ["weather"]}}}
+```
+
 ## Sandboxed code execution
 
 Enable code execution to give the agent `execute_python` and `bash` tools. They

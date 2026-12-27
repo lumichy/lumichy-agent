@@ -15,6 +15,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from ..textsearch import tokenize
 from ..types import ContentItem, ContentType, Message
 
 
@@ -83,19 +84,20 @@ class SessionMemory:
     """
 
     buffer: deque[Message] = field(default_factory=deque)
-    max_tokens: int = 12000
+    # Counts tool calls and results too; same size as the default request budget.
+    max_tokens: int = 32000
     session_id: Optional[str] = None
     store_dir: str = ".sessions"
 
     def add(self, message: Message) -> None:
-        self.buffer.append(message)
+        # Store tool outputs as short as they are sent to the model anyway.
+        self.buffer.append(_clip_tool_results(message, MAX_TOOL_RESULT_TOKENS))
         self._evict()
 
     def _evict(self) -> None:
-        total = sum(_approx_tokens(m.text()) for m in self.buffer)
+        total = sum(_message_tokens(m) for m in self.buffer)
         while total > self.max_tokens and len(self.buffer) > 1:
-            dropped = self.buffer.popleft()
-            total -= _approx_tokens(dropped.text())
+            total -= _message_tokens(self.buffer.popleft())
 
     def messages(self) -> list[Message]:
         return list(self.buffer)
@@ -127,7 +129,9 @@ class SessionMemory:
             return False
         with open(self._path, "r", encoding="utf-8") as f:
             payload = json.load(f)
-        self.buffer = deque(Message.from_dict(m) for m in payload.get("messages", []))
+        self.buffer = deque()
+        for m in payload.get("messages", []):
+            self.add(Message.from_dict(m))
         return True
 
     @classmethod
@@ -135,7 +139,7 @@ class SessionMemory:
         cls,
         session_id: Optional[str] = None,
         store_dir: str = ".sessions",
-        max_tokens: int = 12000,
+        max_tokens: int = 32000,
     ) -> "SessionMemory":
         """Return a session, restoring its transcript if ``session_id`` exists."""
         if session_id is None:
@@ -226,7 +230,7 @@ class LongTermMemory:
         """
         q = query.lower().strip()
         results: list[tuple[float, str, str, list[str]]] = []
-        q_tokens = set(re.findall(r"[a-z0-9]+", q))
+        q_tokens = set(tokenize(q))
 
         # Embedding-based scoring when possible.
         q_vec = None
@@ -243,9 +247,8 @@ class LongTermMemory:
             score = 0.0
             if q_vec is not None and v.get("vec"):
                 score = _cosine(q_vec, v["vec"])
-            elif q_tokens:
-                doc = (k + " " + v["value"]).lower()
-                d_tokens = set(re.findall(r"[a-z0-9]+", doc))
+            elif q:
+                d_tokens = set(tokenize(k + " " + v["value"]))
                 if q_tokens & d_tokens:
                     score = len(q_tokens & d_tokens) / (len(q_tokens | d_tokens) or 1)
             else:

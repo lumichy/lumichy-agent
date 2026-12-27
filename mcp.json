@@ -2,7 +2,8 @@
   "mcpServers": {
     "weather": {
       "command": "python",
-      "args": ["examples/_mcp_weather_server.py"]
+      "args": ["examples/_mcp_weather_server.py"],
+      "autoApprove": ["weather"]
     },
     "github": {
       "command": "npx",

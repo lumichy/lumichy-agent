@@ -236,6 +236,14 @@ class LlmProvider(ABC):
             out.append(item)
         return out
 
+    @staticmethod
+    def _args_error(cut_off: bool) -> str:
+        """Why a tool call's arguments are unusable, worded for the model."""
+        if cut_off:
+            return ("its arguments were cut off because the reply reached the output token limit. "
+                    "Send less in one call, for example write a long file in several smaller parts")
+        return "its arguments were not a valid JSON object. Call it again with valid JSON"
+
     def _split_response(self, text: str, tool_calls: list[dict[str, Any]]) -> LlmResponse:
         content: list[ContentItem] = []
         if text:
@@ -300,11 +308,15 @@ class OpenAiProvider(LlmProvider):
         text = msg.content or ""
         tool_calls = []
         for tc in (msg.tool_calls or []):
+            call: dict[str, Any] = {"id": tc.id, "name": tc.function.name}
             try:
-                args = json.loads(tc.function.arguments or "{}")
+                call["args"] = json.loads(tc.function.arguments or "{}")
             except json.JSONDecodeError:
-                args = {}
-            tool_calls.append({"id": tc.id, "name": tc.function.name, "args": args})
+                call["args"] = None
+            if not isinstance(call["args"], dict):
+                call["args"] = {}
+                call["args_error"] = self._args_error(cut_off=resp.choices[0].finish_reason == "length")
+            tool_calls.append(call)
         out = self._split_response(text, tool_calls)
         out.raw = resp
         out.tokens_used = (resp.usage.total_tokens if resp.usage else 0)
@@ -403,6 +415,9 @@ class AnthropicProvider(LlmProvider):
                 text += block.text
             elif block.type == "tool_use":
                 tool_calls.append({"id": block.id, "name": block.name, "args": block.input})
+        if tool_calls and getattr(resp, "stop_reason", None) == "max_tokens" and resp.content[-1].type == "tool_use":
+            # The SDK returns what it could parse of the last, unfinished call.
+            tool_calls[-1].update(args={}, args_error=self._args_error(cut_off=True))
         out = self._split_response(text, tool_calls)
         out.raw = resp
         out.tokens_used = (resp.usage.input_tokens + resp.usage.output_tokens if resp.usage else 0)

@@ -71,8 +71,17 @@ class MCPServer:
     every MCP tool into the global tool registry so the agent can use them.
     """
 
-    def __init__(self, command: str, args: Optional[list[str]] = None, env: Optional[dict[str, str]] = None):
+    def __init__(
+        self,
+        command: str,
+        args: Optional[list[str]] = None,
+        env: Optional[dict[str, str]] = None,
+        auto_approve: Optional[list[str]] = None,
+    ):
         _require_mcp()
+        # Tools that run without asking the user ("*" = all of this server's).
+        # Every other tool needs approval: it can do anything the server can.
+        self._auto_approve = set(auto_approve or [])
         self._params = StdioServerParameters(command=command, args=args or [], env=env)
         self._session: Optional["ClientSession"] = None
         self._stack: Any = None
@@ -135,7 +144,8 @@ class MCPServer:
             return _parse_mcp_result(result)
 
         mcp_func.__name__ = name
-        return ToolSpec(name=name, description=description, func=mcp_func, parameters=parameters)
+        return ToolSpec(name=name, description=description, func=mcp_func, parameters=parameters,
+                        dangerous=not self._auto_approve & {name, "*"})
 
     def register_tools(self) -> list[str]:
         """Register all MCP tools into the global registry. Returns tool names."""
@@ -197,6 +207,10 @@ def load_mcp_config(path: str = "mcp.json") -> dict[str, dict[str, Any]]:
     ``args`` and ``env`` values are expanded from the host environment, so you
     can keep secrets (tokens) out of the config file.
 
+    MCP tools ask the user for approval before each call. To let harmless ones
+    run without asking, list them per server: ``"autoApprove": ["get_weather"]``
+    (``["*"]`` for all tools of that server).
+
     Returns the ``mcpServers`` mapping (server name -> launch options).
     """
     import os
@@ -237,6 +251,7 @@ class MCPConnectionManager:
                     command=opts["command"],
                     args=opts.get("args"),
                     env=opts.get("env"),
+                    auto_approve=opts.get("autoApprove"),
                 )
             )
 

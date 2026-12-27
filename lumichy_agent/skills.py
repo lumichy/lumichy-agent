@@ -125,22 +125,39 @@ def select_skills(provider, query: str, skills: list[SkillInfo]) -> list[str]:
     """
     if not skills:
         return []
-    catalog = catalog_prompt(skills)
-    known = {s.name for s in skills}
-    from .llm import LlmRequest
-    from .types import ContentItem, ContentType
-    messages = [
-        Message(role="system", content=[ContentItem(type=ContentType.TEXT, text=_SELECT_SYSTEM)]),
-        Message(
-            role="user",
-            content=[ContentItem(type=ContentType.TEXT, text=f"{catalog}\n\nUser request: {query}\n\nReturn the JSON now.")],
-        ),
-    ]
     try:
-        resp = provider.complete(LlmRequest(messages=messages, temperature=0.0, max_tokens=512))
+        resp = provider.complete(_selection_request(query, skills))
     except Exception:
         return []
-    return _parse_selection(resp.text(), known)
+    return _parse_selection(resp.text(), {s.name for s in skills})
+
+
+async def aselect_skills(provider, query: str, skills: list[SkillInfo]) -> list[str]:
+    """Async variant of :func:`select_skills`."""
+    if not skills:
+        return []
+    try:
+        resp = await provider.acomplete(_selection_request(query, skills))
+    except Exception:
+        return []
+    return _parse_selection(resp.text(), {s.name for s in skills})
+
+
+def _selection_request(query: str, skills: list[SkillInfo]):
+    # No session_id on purpose: this side question is not part of the
+    # conversation, and an LLM router would take it for a new user turn.
+    from .llm import LlmRequest
+    from .types import ContentItem
+    return LlmRequest(
+        messages=[
+            Message(role="system", content=[ContentItem.text_item(_SELECT_SYSTEM)]),
+            Message(role="user", content=[ContentItem.text_item(
+                f"{catalog_prompt(skills)}\n\nUser request: {query}\n\nReturn the JSON now."
+            )]),
+        ],
+        temperature=0.0,
+        max_tokens=512,
+    )
 
 
 def _parse_selection(text: str, known: set[str]) -> list[str]:
@@ -236,4 +253,15 @@ def resolve_skills(query: str, skills: list[SkillInfo], provider) -> str:
         if names:
             return _render_selected(skills, names)
     # Offline / LLM-picked-nothing fallback: trigger substring match.
+    return generate_skills_prompt(query, skills)
+
+
+async def aresolve_skills(query: str, skills: list[SkillInfo], provider) -> str:
+    """Async variant of :func:`resolve_skills`."""
+    if not skills:
+        return ""
+    if provider is not None:
+        names = await aselect_skills(provider, query, skills)
+        if names:
+            return _render_selected(skills, names)
     return generate_skills_prompt(query, skills)

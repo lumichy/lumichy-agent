@@ -59,10 +59,15 @@ def interactive_approval(pending: PendingToolCall) -> None:
     name = pending.call.name
     args = pending.call.args
 
-    # A whitelist of always-safe operations. (search_files is the grep-like
-    # read-only search; web_search is marked non-dangerous too.)
-    if name in {"read_file", "search_files", "calculator", "web_search", "list_directory"}:
-        pending.approve()
+    # Only calls that need approval get here, so do not approve read_file by
+    # name: it asks only for files outside the working directory or for files
+    # that may hold secrets, such as .env.
+    if name in {"read_file", "search_files", "list_directory"}:
+        answer = input(f"\n  {name} wants to read {args.get('path')!r}. Allow? [y/N] ")
+        if answer.strip().lower() in {"y", "yes"}:
+            pending.approve()
+        else:
+            pending.reject()
         return
 
     # write_file is the only dangerous tool registered by default. Instead of
@@ -174,9 +179,9 @@ def main_deny_all() -> None:
 def main_builtin_prompt() -> None:
     """No external callback: the Agent's built-in prompt asks the user.
 
-    With no ``approval_callback`` supplied, the default callback only
-    auto-approves read-only tools and leaves dangerous ones undecided, so the
-    Agent falls back to its interactive console prompt for ``write_file``.
+    With no ``approval_callback`` supplied, the default callback decides
+    nothing, so the Agent falls back to its interactive console prompt for
+    every call that needs approval, such as ``write_file``.
     """
     provider = build_provider(os.environ.get("DEFAULT_PROVIDER", "openai"))
     # No approval_callback -> uses the default, which defers dangerous tools to

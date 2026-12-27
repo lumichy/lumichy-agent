@@ -27,7 +27,7 @@ from .mcp import connect_mcp_servers
 from .memory import ContextOptimizer, LongTermMemory, SessionMemory, make_memory_tools
 from .planning import Plan, Task, acreate_plan, areflect, create_plan, reflect
 from .rag_tools import build_context, make_rag_tools
-from .skills import load_skill_catalog, resolve_skills
+from .skills import aresolve_skills, load_skill_catalog, resolve_skills
 from .tools.registry import all_tools, execute, execute_async, register, schemas
 from .types import AgentEventHandler, AgentEvent, AgentResult, ContentItem, ContentType, Message
 
@@ -49,6 +49,15 @@ _RAW_TOOL_MARKUP = re.compile(r"<[｜|]{1,2}DSML[｜|]{1,2}|<tool_call>|<｜tool
 
 def _has_raw_tool_markup(text: str) -> bool:
     return bool(text) and bool(_RAW_TOOL_MARKUP.search(text))
+
+
+def _visible(text: str) -> str:
+    """Escape control and invisible characters (e.g. terminal escape codes), which
+    could hide part of what the user is asked to approve."""
+    return "".join(
+        c if c.isprintable() or c in "\n\t\u3000" else c.encode("unicode_escape").decode("ascii")
+        for c in text.replace("\r\n", "\n")
+    )
 
 
 class State(str, Enum):
@@ -105,6 +114,7 @@ class Agent:
         self.max_tokens = max_tokens or int(os.environ.get("DEFAULT_MAX_TOKENS") or 2048)
         self.ctx = context or ExecutionContext()
         self.system_prompt = system_prompt
+        self._run_cache: dict[str, str] = {}  # see _once_per_run
         self._plan_message: Optional[Message] = None  # the current run's plan (use_planning)
         self.use_planning = use_planning
         self.skills_prompt = skills_prompt
@@ -245,6 +255,24 @@ class Agent:
         elif ev.kind == "final":
             self._logger.info("FINAL   -> %s", _t(ev.data.get("output")))
 
+    def _once_per_run(self, key: str, make):
+        """Prompt parts that depend only on the user's message are built once per run.
+
+        _system() runs before every LLM call; choosing skills costs an LLM call
+        and RAG an embedding call each time. A stable prompt also keeps the
+        provider's prefix cache usable.
+        """
+        if key not in self._run_cache:
+            self._run_cache[key] = make()
+        return self._run_cache[key]
+
+    async def _aprepare_prompt(self, query: str) -> None:
+        """Fill the per-run prompt parts without blocking the event loop."""
+        if self.skills and query:
+            self._run_cache["skills"] = await aresolve_skills(query, self.skills, self.provider)
+        if self.rag_store is not None and query:
+            self._run_cache["rag"] = await asyncio.to_thread(build_context, self.rag_store, query, top_k=5)
+
     def _system(self) -> Message:
         prompt = self.system_prompt
         if self.skills_prompt:
@@ -261,7 +289,7 @@ class Agent:
         # disclose only their bodies (Progressive Disclosure). No LLM call (or a
         # silent failure) leaves the static skills_prompt untouched.
         if self.skills and query:
-            dynamic = resolve_skills(query, self.skills, self.provider)
+            dynamic = self._once_per_run("skills", lambda: resolve_skills(query, self.skills, self.provider))
             if dynamic:
                 prompt += f"\n\n{dynamic}"
 
@@ -276,7 +304,7 @@ class Agent:
             # Pre-inject the most relevant document chunks into the system
             # prompt so the agent can answer grounded in local docs even before
             # it decides to call rag_search explicitly.
-            ctx_block = build_context(self.rag_store, query, top_k=5)
+            ctx_block = self._once_per_run("rag", lambda: build_context(self.rag_store, query, top_k=5))
             if ctx_block:
                 prompt += f"\n\n{ctx_block}"
         if self.verbose or self.ctx.trace_enabled:
@@ -406,6 +434,7 @@ class Agent:
             for m in self.session.messages():
                 self.ctx.add_message(m)
         self.ctx.add_message(Message(role="user", content=[ContentItem.text_item(user_input)]))
+        self._run_cache = {}
         if self.verbose or self.ctx.trace_enabled:
             self.ctx.emit("user", prompt=user_input)
         if self.session:
@@ -461,40 +490,9 @@ class Agent:
                 # Execute all queued tool calls from the last assistant message.
                 pending_calls = [c for c in self.ctx.messages[-1].content if c.type == ContentType.TOOL_CALL]
                 result_msg = Message(role="tool")
-                # Run the tool executions themselves in parallel when the
-                # orchestrator requests it; approval/pre-tool hooks still run
-                # up front (sequentially) so blocked calls never execute.
-                to_run: list[Any] = []  # list of (call, denial_or_None)
-                for c in pending_calls:
-                    call = self._from_content(c)
-                    # PreToolUse hooks can block execution before any approval
-                    # logic runs.
-                    allowed, pre_reason = self._pre_tool_use_allowed(call)
-                    if not allowed:
-                        msg = (
-                            f"The tool call {call.name} was blocked by a PreToolUse "
-                            f"hook ({pre_reason}) and was NOT executed. The operation "
-                            f"failed; no file was created or changed. You MUST tell the "
-                            f"user the action was blocked and never claim it succeeded."
-                        )
-                        self.ctx.emit("tool_result", name=call.call_id, tool=call.name, output=msg, is_error=True)
-                        result_msg.add(ContentItem.tool_result(call.call_id, msg, is_error=True))
-                        self.ctx.deny(call.call_id)
-                        continue
-                    decision = self._authorize(call)
-                    if not decision:
-                        msg = (
-                            f"The tool call {call.name} was denied by the approval "
-                            f"hook and was NOT executed. The operation failed; no file "
-                            f"was created or changed. You MUST tell the user the action "
-                            f"was blocked and never claim it succeeded. Do not retry it "
-                            f"or a similar command; if you need its output, ask the user "
-                            f"to run it and share the result."
-                        )
-                        self.ctx.emit("tool_result", name=call.call_id, tool=call.name, output=msg, is_error=True)
-                        result_msg.add(ContentItem.tool_result(call.call_id, msg, is_error=True))
-                        continue
-                    to_run.append(call)
+                # Approval and hooks run up front, one call at a time; only the
+                # executions run concurrently when parallel mode is requested.
+                to_run = self._screen_calls(pending_calls, result_msg)
 
                 if to_run:
                     if self.execution_mode == "parallel" and len(to_run) > 1:
@@ -631,11 +629,13 @@ class Agent:
             for m in self.session.messages():
                 self.ctx.add_message(m)
         self.ctx.add_message(Message(role="user", content=[ContentItem.text_item(user_input)]))
+        self._run_cache = {}
         if self.verbose or self.ctx.trace_enabled:
             self.ctx.emit("user", prompt=user_input)
         if self.session:
             self.session.add(self.ctx.messages[-1])
 
+        await self._aprepare_prompt(user_input)
         plan: Optional[Plan] = None
         if self.use_planning:
             plan = await acreate_plan(self.provider, user_input)
@@ -684,37 +684,9 @@ class Agent:
             elif state == State.ACT:
                 pending_calls = [c for c in self.ctx.messages[-1].content if c.type == ContentType.TOOL_CALL]
                 result_msg = Message(role="tool")
-                # Approve/block up front (sequentially); only the executions run
-                # concurrently when parallel mode is requested.
-                to_run: list[Any] = []
-                for c in pending_calls:
-                    call = self._from_content(c)
-                    allowed, pre_reason = self._pre_tool_use_allowed(call)
-                    if not allowed:
-                        msg = (
-                            f"The tool call {call.name} was blocked by a PreToolUse "
-                            f"hook ({pre_reason}) and was NOT executed. The operation "
-                            f"failed; no file was created or changed. You MUST tell the "
-                            f"user the action was blocked and never claim it succeeded."
-                        )
-                        self.ctx.emit("tool_result", name=call.call_id, tool=call.name, output=msg, is_error=True)
-                        result_msg.add(ContentItem.tool_result(call.call_id, msg, is_error=True))
-                        self.ctx.deny(call.call_id)
-                        continue
-                    decision = self._authorize(call)
-                    if not decision:
-                        msg = (
-                            f"The tool call {call.name} was denied by the approval "
-                            f"hook and was NOT executed. The operation failed; no file "
-                            f"was created or changed. You MUST tell the user the action "
-                            f"was blocked and never claim it succeeded. Do not retry it "
-                            f"or a similar command; if you need its output, ask the user "
-                            f"to run it and share the result."
-                        )
-                        self.ctx.emit("tool_result", name=call.call_id, tool=call.name, output=msg, is_error=True)
-                        result_msg.add(ContentItem.tool_result(call.call_id, msg, is_error=True))
-                        continue
-                    to_run.append(call)
+                # Approval and hooks run up front, one call at a time; only the
+                # executions run concurrently when parallel mode is requested.
+                to_run = self._screen_calls(pending_calls, result_msg)
 
                 if to_run:
                     if self.execution_mode == "parallel" and len(to_run) > 1:
@@ -791,11 +763,46 @@ class Agent:
     def _to_call(self, tc: dict) -> "object":
         from .types import ToolCall
         call_id = tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"
-        return ToolCall(call_id=call_id, name=tc["name"], args=tc.get("args", {}))
+        return ToolCall(call_id=call_id, name=tc["name"], args=tc.get("args", {}), args_error=tc.get("args_error"))
 
     def _from_content(self, item: ContentItem):
         from .types import ToolCall
-        return ToolCall(call_id=item.data["call_id"], name=item.data["name"], args=item.data["args"])
+        return ToolCall(call_id=item.data["call_id"], name=item.data["name"], args=item.data["args"],
+                        args_error=item.data.get("args_error"))
+
+    def _screen_calls(self, pending_calls: list[ContentItem], result_msg: Message) -> list[Any]:
+        """Return the calls that may run; answer the others in ``result_msg``."""
+        to_run: list[Any] = []
+        for c in pending_calls:
+            call = self._from_content(c)
+            if call.args_error:
+                refusal = f"The tool call {call.name} was NOT executed: {call.args_error}."
+            else:
+                # PreToolUse hooks can block execution before any approval logic runs.
+                allowed, pre_reason = self._pre_tool_use_allowed(call)
+                if not allowed:
+                    refusal = (
+                        f"The tool call {call.name} was blocked by a PreToolUse "
+                        f"hook ({pre_reason}) and was NOT executed. The operation "
+                        f"failed; no file was created or changed. You MUST tell the "
+                        f"user the action was blocked and never claim it succeeded."
+                    )
+                    self.ctx.deny(call.call_id)
+                elif not self._authorize(call):
+                    refusal = (
+                        f"The tool call {call.name} was denied by the approval "
+                        f"hook and was NOT executed. The operation failed; no file "
+                        f"was created or changed. You MUST tell the user the action "
+                        f"was blocked and never claim it succeeded. Do not retry it "
+                        f"or a similar command; if you need its output, ask the user "
+                        f"to run it and share the result."
+                    )
+                else:
+                    to_run.append(call)
+                    continue
+            self.ctx.emit("tool_result", name=call.call_id, tool=call.name, output=refusal, is_error=True)
+            result_msg.add(ContentItem.tool_result(call.call_id, refusal, is_error=True))
+        return to_run
 
     def _pre_tool_use_allowed(self, call) -> tuple[bool, str]:
         """Run PreToolUse hooks; return (allowed, reason).
@@ -822,7 +829,8 @@ class Agent:
         if self.ctx.is_rejected(call):
             return False
         spec = next((t for t in all_tools() if t.name == call.name), None)
-        if spec and not spec.dangerous:
+        # An unknown tool has nothing to approve: execute() reports the error.
+        if spec is None or not spec.requires_approval(call.args, self.ctx):
             return True
         # Dangerous tools need human approval. When dangerously_skip_permissions
         # is set, bypass approval entirely (use with care).
@@ -845,10 +853,15 @@ class Agent:
         """
         call = pending.call
         print(f"\n[APPROVAL REQUIRED] dangerous tool: {call.name}")
-        if call.args:
-            pretty = json.dumps(call.args, ensure_ascii=False)
-            preview = pretty if len(pretty) <= 300 else pretty[:297] + "..."
-            print(f"   args: {preview}")
+        # Show everything: approving code or file content that was cut off
+        # would mean approving something the user has not seen.
+        for name, value in (call.args or {}).items():
+            text = _visible(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+            if "\n" in text:
+                print(f"   {name}:")
+                print("\n".join(f"   | {line}" for line in text.split("\n")))
+            else:
+                print(f"   {name}: {text}")
         try:
             answer = input("   Allow this action? [y/N] ").strip().lower()
         except (EOFError, KeyboardInterrupt):

@@ -98,7 +98,10 @@ def _decode_output(data: bytes) -> str:
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
-        return data.decode(locale.getpreferredencoding(False), errors="replace")
+        # "mbcs" is the Windows code page. getpreferredencoding() would answer
+        # utf-8 there when PYTHONUTF8=1 is set.
+        encoding = "mbcs" if os.name == "nt" else locale.getpreferredencoding(False)
+        return data.decode(encoding, errors="replace")
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:

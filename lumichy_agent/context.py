@@ -149,7 +149,8 @@ class PendingToolCall:
 
 
 def default_approval_callback(pending: PendingToolCall) -> None:
-    """Safe-by-default: auto-approve read-only tools, ask for the rest."""
-    read_only = {"read_file", "search", "calculator", "web_search", "list_directory"}
-    if pending.call.name in read_only:
-        pending.approve()
+    """Decide nothing, so the built-in console prompt asks the user.
+
+    Only calls that need approval get here. Do not approve by tool name:
+    ``read_file`` is harmless in the working directory but not for ``.env``.
+    """
